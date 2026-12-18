@@ -1,0 +1,25 @@
+[package]
+name = "oleanz"
+version = "0.1.0"
+edition = "2021"
+description = "Specialized bit-exact lossless compressor and decompressor for Lean 4 .olean artifacts"
+readme = "README.md"
+keywords = ["lean", "lean4", "olean", "compression", "zstd"]
+categories = ["compression", "command-line-utilities"]
+
+[features]
+default = []
+xz = ["dep:xz2"]
+pkg-config-zstd = ["zstd/pkg-config"]
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+rustc-hash = "2.0"
+sha2 = "0.10"
+zstd = "0.13"
+xz2 = { version = "0.1", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

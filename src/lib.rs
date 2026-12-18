@@ -1,0 +1,19 @@
+//! Specialized bit-exact lossless compressor and decompressor for Lean 4
+//! `.olean` artifacts (`.olean`, `.olean.server`, `.olean.private`).
+
+pub mod backend;
+pub mod error;
+pub mod format;
+mod io_bits;
+mod lean_hash;
+mod olean;
+pub mod transform;
+
+pub use backend::Backend;
+pub use error::{hex_bytes, Error, Result};
+pub use format::{
+    compress_segments, decompress_segments, inspect, sha256_bytes, verify, ArchiveInfo,
+    ArchiveMode, CompressOptions, DecodedSegment, DecompressOptions, RefInfo, SegmentInfo,
+    SegmentInput, SegmentKind, StreamStat, DEFAULT_MAX_EXPANDED_BYTES, MAGIC, VERSION,
+};
+pub use transform::{TransformMode, STREAM_NAMES};

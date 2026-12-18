@@ -1,0 +1,585 @@
+use oleanz::{
+    compress_segments, decompress_segments, inspect, verify, ArchiveMode, Backend, CompressOptions,
+    DecompressOptions, Error, SegmentInput, SegmentKind, TransformMode, MAGIC,
+};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+/// Build a minimal valid Lean 4 `.olean` v2 binary with synthetic objects
+/// (strings, Names, Levels, Exprs, arrays, scalar arrays, mpz, thunk) so unit
+/// tests work offline without an external corpus.
+fn make_synthetic_olean(base_addr: u64, gmp: bool) -> (Vec<u8>, u64) {
+    let mut b = Vec::new();
+    // 88-byte v2 header
+    b.extend_from_slice(b"olean");
+    b.push(2); // version
+    b.push(u8::from(gmp)); // flags
+    b.extend_from_slice(&[0u8; 33]); // lean_version
+    b.extend_from_slice(&[b'a'; 40]); // git_hash
+    b.extend_from_slice(&base_addr.to_le_bytes());
+    let root_off = b.len();
+    b.extend_from_slice(&0u64.to_le_bytes()); // root_ptr placeholder
+
+    let push_pad = |buf: &mut Vec<u8>| {
+        while buf.len() & 7 != 0 {
+            buf.push(0);
+        }
+    };
+
+    // obj 0: LeanString "Nat" (ASCII)
+    let str_nat = base_addr + b.len() as u64;
+    b.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 249]);
+    b.extend_from_slice(&4u64.to_le_bytes()); // size incl NUL
+    b.extend_from_slice(&4u64.to_le_bytes()); // cap
+    b.extend_from_slice(&3u64.to_le_bytes()); // chars
+    b.extend_from_slice(b"Nat\0");
+    push_pad(&mut b);
+
+    // obj 1: LeanString with UTF-8 "αβ" (4 bytes, 2 chars)
+    let str_utf8 = base_addr + b.len() as u64;
+    let s = "αβ".as_bytes();
+    b.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 249]);
+    b.extend_from_slice(&((s.len() + 1) as u64).to_le_bytes());
+    b.extend_from_slice(&((s.len() + 1) as u64).to_le_bytes());
+    b.extend_from_slice(&2u64.to_le_bytes());
+    b.extend_from_slice(s);
+    b.push(0);
+    push_pad(&mut b);
+
+    // obj 2: LeanScalarArray (elem_sz = 1, 5 bytes)
+    let sarr = base_addr + b.len() as u64;
+    b.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 248]);
+    b.extend_from_slice(&5u64.to_le_bytes());
+    b.extend_from_slice(&5u64.to_le_bytes());
+    b.extend_from_slice(&[10, 20, 30, 40, 50]);
+    push_pad(&mut b);
+
+    // obj 3: LeanMPZ (1 limb)
+    let mpz = base_addr + b.len() as u64;
+    let limb_bytes = if gmp { 8 } else { 4 };
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&((24 + limb_bytes) as u16).to_le_bytes());
+    b.push(0);
+    b.push(250);
+    if gmp {
+        b.extend_from_slice(&1i32.to_le_bytes()); // alloc
+        b.extend_from_slice(&1i32.to_le_bytes()); // size
+        b.extend_from_slice(&(mpz + 24).to_le_bytes());
+        b.extend_from_slice(&42u64.to_le_bytes());
+    } else {
+        b.extend_from_slice(&[0, 0, 0, 0]); // sign = +
+        b.extend_from_slice(&1u32.to_le_bytes()); // size
+        b.extend_from_slice(&(mpz + 24).to_le_bytes());
+        b.extend_from_slice(&42u32.to_le_bytes());
+    }
+    push_pad(&mut b);
+
+    // obj 4: Name.str (anonymous, "Nat") with intentionally mismatched hash -> tests pred fallback!
+    let name_bad = base_addr + b.len() as u64;
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&32u16.to_le_bytes());
+    b.push(2);
+    b.push(1);
+    b.extend_from_slice(&1u64.to_le_bytes()); // scalar 0
+    b.extend_from_slice(&str_nat.to_le_bytes());
+    b.extend_from_slice(&0xdead_beef_cafe_babeu64.to_le_bytes());
+
+    // obj 5: Expr.app (5, 2, 8) repeated to exercise hot table & MRU
+    let mut prev = name_bad;
+    for k in 0..30u64 {
+        let cur = base_addr + b.len() as u64;
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&32u16.to_le_bytes());
+        b.push(2);
+        b.push(5);
+        b.extend_from_slice(&prev.to_le_bytes());
+        let arg = if k % 3 == 0 {
+            str_nat
+        } else if k % 3 == 1 {
+            str_utf8
+        } else {
+            ((k % 12) << 1) | 1
+        };
+        b.extend_from_slice(&arg.to_le_bytes());
+        b.extend_from_slice(&(k.wrapping_mul(1315423911)).to_le_bytes());
+        prev = cur;
+    }
+
+    // obj N: LeanThunk (tag 251, verbatim other_obj, 24 bytes)
+    let thunk = base_addr + b.len() as u64;
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&24u16.to_le_bytes());
+    b.push(0);
+    b.push(251);
+    b.extend_from_slice(&prev.to_le_bytes());
+    b.extend_from_slice(&0u64.to_le_bytes());
+
+    // Root: LeanArray referencing all top objects
+    let root = base_addr + b.len() as u64;
+    let elems = [str_nat, str_utf8, sarr, mpz, prev, thunk, (999u64 << 1) | 1];
+    b.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 246]);
+    b.extend_from_slice(&(elems.len() as u64).to_le_bytes());
+    b.extend_from_slice(&(elems.len() as u64).to_le_bytes());
+    for e in elems {
+        b.extend_from_slice(&e.to_le_bytes());
+    }
+
+    b[root_off..root_off + 8].copy_from_slice(&root.to_le_bytes());
+    (b, root)
+}
+
+#[test]
+fn roundtrip_synthetic_s11_and_s4_and_raw_backend() {
+    for gmp in [true, false] {
+        let (raw, _) = make_synthetic_olean(0x1_0000_0000, gmp);
+        for mode in [TransformMode::S11, TransformMode::S4] {
+            for backend in [Backend::Zstd, Backend::None] {
+                let arch = compress_segments(
+                    &[SegmentInput {
+                        kind: SegmentKind::Olean,
+                        data: &raw,
+                    }],
+                    &[],
+                    CompressOptions {
+                        mode,
+                        backend,
+                        level: 4,
+                    },
+                )
+                .unwrap();
+                let info = verify(&arch, &[], 64 * 1024 * 1024).unwrap();
+                assert_eq!(info.total_orig_bytes as usize, raw.len());
+                let dec = decompress_segments(&arch, &[], DecompressOptions::default()).unwrap();
+                assert_eq!(dec.len(), 1);
+                assert_eq!(dec[0].data, raw);
+            }
+        }
+    }
+}
+
+#[test]
+fn roundtrip_exceptions_nonstandard_headers_padding_non_utf8_mpz() {
+    let (mut raw, _) = make_synthetic_olean(0x2_0000_0000, true);
+    // 1. Mutate LeanString "Nat" (at offset 96): non-zero rc, wrong cs_sz, wrong char count, non-NUL, non-zero pad
+    raw[96] = 0x7f; // rc != 0
+    raw[100] = 9; // cs_sz != 1
+    raw[102] = 3; // other != 0
+    raw[120] = 99; // chars != 3
+    raw[131] = b'X'; // non-NUL terminator
+    raw[132] = 0xab; // non-zero alignment padding
+    raw[135] = 0xcd;
+
+    // 2. Mutate UTF-8 string (offset 136) into invalid UTF-8 bytes
+    assert_eq!(raw[136 + 7], 249);
+    raw[136 + 32] = 0xff;
+    raw[136 + 33] = 0xfe;
+
+    // 3. Mutate scalar array (offset 176) padding + rc
+    assert_eq!(raw[176 + 7], 248);
+    raw[176 + 1] = 0x33;
+    raw[176 + 29] = 0x55; // non-zero pad
+
+    // 4. Mutate MPZ (offset 208) d_ptr and rc
+    assert_eq!(raw[208 + 7], 250);
+    raw[208 + 2] = 0x11;
+    raw[208 + 16] ^= 0x08; // non-standard d_ptr
+
+    // Pad with repeated clones to force S11 instead of tiny-file raw fallback
+    let (big, _) = make_synthetic_olean(0x3_0000_0000, true);
+    let mut padded = raw.clone();
+    // Append a 20 KiB scalar array (all zeros -> huge ratio, keeps S11)
+    let sa_off = padded.len();
+    padded.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 248]);
+    padded.extend_from_slice(&20_000u64.to_le_bytes());
+    padded.extend_from_slice(&20_000u64.to_le_bytes());
+    padded.resize(sa_off + 24 + 20_000, 0);
+    let _ = big;
+
+    let arch = compress_segments(
+        &[SegmentInput {
+            kind: SegmentKind::Olean,
+            data: &padded,
+        }],
+        &[],
+        CompressOptions::default(),
+    )
+    .unwrap();
+    let info = inspect(&arch).unwrap();
+    assert_eq!(info.mode, ArchiveMode::S11);
+    assert!(info.has_exceptions, "expected exception stream to activate");
+    let dec = decompress_segments(&arch, &[], DecompressOptions::default()).unwrap();
+    assert_eq!(dec[0].data, padded);
+}
+
+#[test]
+fn roundtrip_ref_context_and_external_pointer_dedup() {
+    let (parent, parent_root) = make_synthetic_olean(0x10_0000_0000, true);
+    // Child segment pointing repeatedly into `parent_root`
+    let child_base = 0x20_0000_0000u64;
+    let mut child = Vec::new();
+    child.extend_from_slice(b"olean");
+    child.push(2);
+    child.push(1);
+    child.extend_from_slice(&[0u8; 33]);
+    child.extend_from_slice(&[b'b'; 40]);
+    child.extend_from_slice(&child_base.to_le_bytes());
+    let root_off = child.len();
+    child.extend_from_slice(&0u64.to_le_bytes());
+    let mut prev = parent_root;
+    for k in 0..800u64 {
+        let cur = child_base + child.len() as u64;
+        child.extend_from_slice(&0u32.to_le_bytes());
+        child.extend_from_slice(&32u16.to_le_bytes());
+        child.push(2);
+        child.push(5);
+        child.extend_from_slice(&prev.to_le_bytes());
+        child.extend_from_slice(&parent_root.to_le_bytes());
+        child.extend_from_slice(&(k & 0xff).to_le_bytes());
+        prev = cur;
+    }
+    child[root_off..root_off + 8].copy_from_slice(&prev.to_le_bytes());
+
+    // 1. With --ref parent
+    let with_ref = compress_segments(
+        &[SegmentInput {
+            kind: SegmentKind::Private,
+            data: &child,
+        }],
+        &[&parent],
+        CompressOptions::default(),
+    )
+    .unwrap();
+    let info = inspect(&with_ref).unwrap();
+    assert_eq!(info.refs.len(), 1);
+    assert_eq!(info.mode, ArchiveMode::S11);
+
+    // Missing ref fails
+    assert!(decompress_segments(&with_ref, &[], DecompressOptions::default()).is_err());
+    // Wrong ref fails
+    let mut bad_parent = parent.clone();
+    bad_parent[10] ^= 1;
+    assert!(matches!(
+        decompress_segments(&with_ref, &[&bad_parent], DecompressOptions::default()),
+        Err(Error::RefMismatch { index: 0, .. })
+    ));
+    // Correct ref succeeds bit-exact
+    let dec = decompress_segments(&with_ref, &[&parent], DecompressOptions::default()).unwrap();
+    assert_eq!(dec[0].data, child);
+
+    // 2. Standalone without --ref (exercises external pointer dedup table!)
+    let standalone = compress_segments(
+        &[SegmentInput {
+            kind: SegmentKind::Private,
+            data: &child,
+        }],
+        &[],
+        CompressOptions::default(),
+    )
+    .unwrap();
+    let dec2 = decompress_segments(&standalone, &[], DecompressOptions::default()).unwrap();
+    assert_eq!(dec2[0].data, child);
+}
+
+#[test]
+fn fallback_for_arbitrary_bytes_and_olean_v3_and_bad_cap() {
+    let inputs: Vec<Vec<u8>> = vec![
+        b"hello world, not an olean".to_vec(),
+        vec![0u8; 7], // non-8-byte aligned
+        {
+            let mut v = vec![0u8; 128];
+            v[..5].copy_from_slice(b"olean");
+            v[5] = 3; // unsupported v3
+            v
+        },
+        {
+            // cap != size on string -> clean raw fallback
+            let (mut v, _) = make_synthetic_olean(0x1000_0000, true);
+            v[96 + 16] = 99;
+            v
+        },
+    ];
+    for data in inputs {
+        let arch = compress_segments(
+            &[SegmentInput {
+                kind: SegmentKind::Other,
+                data: &data,
+            }],
+            &[],
+            CompressOptions::default(),
+        )
+        .unwrap();
+        let info = inspect(&arch).unwrap();
+        assert_eq!(info.mode, ArchiveMode::RawFallback);
+        let dec = decompress_segments(&arch, &[], DecompressOptions::default()).unwrap();
+        assert_eq!(dec[0].data, data);
+    }
+}
+
+#[test]
+fn reject_corrupt_truncated_bitflip_and_oversized_archives() {
+    let (mut raw, _) = make_synthetic_olean(0x4_0000_0000, true);
+    let sa_off = raw.len();
+    raw.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 248]);
+    raw.extend_from_slice(&16_384u64.to_le_bytes());
+    raw.extend_from_slice(&16_384u64.to_le_bytes());
+    raw.resize(sa_off + 24 + 16_384, 0);
+
+    let arch = compress_segments(
+        &[SegmentInput {
+            kind: SegmentKind::Olean,
+            data: &raw,
+        }],
+        &[],
+        CompressOptions::default(),
+    )
+    .unwrap();
+
+    // Every single truncation fails cleanly (no panic)
+    for cut in 0..arch.len() {
+        assert!(
+            decompress_segments(&arch[..cut], &[], DecompressOptions::default()).is_err(),
+            "truncation at {cut} unexpectedly succeeded"
+        );
+    }
+
+    // Trailing byte fails
+    let mut with_tail = arch.clone();
+    with_tail.push(0);
+    assert!(matches!(
+        decompress_segments(&with_tail, &[], DecompressOptions::default()),
+        Err(Error::TrailingBytes(1))
+    ));
+
+    // Bit flips across the entire archive never panic and never emit corrupted bytes;
+    // any rare accepted flip (e.g. an unreferenced trailing shared_bits flag or unused zstd bit)
+    // must still decode bit-identically and pass SHA-256.
+    for i in 0..arch.len() {
+        let mut flipped = arch.clone();
+        flipped[i] ^= 0x01;
+        match decompress_segments(&flipped, &[], DecompressOptions::default()) {
+            Err(_) => {}
+            Ok(dec) => {
+                assert_eq!(dec[0].data, raw, "bit flip at byte {i} produced corrupt output!");
+                eprintln!("note: benign bit flip at byte {i}/{} decoded identically", arch.len());
+                // Must only ever occur in payload, never in the 4-byte-checksummed header.
+                assert!(i >= 51, "header bit flip at byte {i} bypassed header checksum!");
+            }
+        }
+    }
+
+    // Max expanded size enforced
+    assert!(matches!(
+        decompress_segments(
+            &arch,
+            &[],
+            DecompressOptions {
+                max_expanded_bytes: 1024,
+                verify_checksum: true,
+            }
+        ),
+        Err(Error::SizeLimitExceeded { .. })
+    ));
+
+    // Forged 100-byte archive claiming 16 GiB raw-fallback never OOMs or succeeds
+    let mut bomb = Vec::new();
+    bomb.extend_from_slice(MAGIC);
+    bomb.push(1); // version
+    bomb.push(0); // RawFallback
+    bomb.push(1); // Zstd
+    bomb.push(0); // flags
+    bomb.push(0); // n_refs
+    bomb.push(1); // n_segs
+    bomb.push(0); // kind
+    // 16 GiB - 1 in uleb128
+    let mut v = (16u64 << 30) - 1;
+    while v >= 0x80 {
+        bomb.push(((v as u8) & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    bomb.push(v as u8);
+    bomb.extend_from_slice(&[0u8; 32]); // fake sha256
+    let btag = oleanz::sha256_bytes(&bomb);
+    bomb.extend_from_slice(&btag[..4]);
+    bomb.push(4); // comp_len = 4
+    bomb.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]); // truncated zstd frame
+    assert!(matches!(
+        decompress_segments(&bomb, &[], DecompressOptions::default()),
+        Err(Error::Codec(_)) | Err(Error::CorruptData(_))
+    ));
+
+    // Forged S11 header claiming 16 GiB segment with tiny token stream never OOMs
+    let mut bomb2 = Vec::new();
+    bomb2.extend_from_slice(MAGIC);
+    bomb2.extend_from_slice(&[1, 1, 0, 2, 0, 1, 0]);
+    let mut v = 16u64 << 30;
+    while v >= 0x80 {
+        bomb2.push(((v as u8) & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    bomb2.push(v as u8);
+    bomb2.extend_from_slice(&[0u8; 32]);
+    bomb2.push(26); // n_streams
+    bomb2.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // reserved bits set!
+    assert!(decompress_segments(&bomb2, &[], DecompressOptions::default()).is_err());
+
+    // Forged S11 archive with valid header checksum claiming 16 GiB segment & huge array (no OOM)
+    let mut bomb3 = Vec::new();
+    bomb3.extend_from_slice(MAGIC);
+    bomb3.extend_from_slice(&[1, 1, 0, 2, 0, 1, 0]);
+    let mut v = 16u64 << 30;
+    while v >= 0x80 {
+        bomb3.push(((v as u8) & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    bomb3.push(v as u8);
+    bomb3.extend_from_slice(&[0u8; 32]);
+    let tag = oleanz::sha256_bytes(&bomb3);
+    bomb3.extend_from_slice(&tag[..4]);
+    bomb3.push(26); // n_streams
+    let all_raw = (1u32 << 0) | (1u32 << 1) | (1u32 << 13) | (1u32 << 18);
+    bomb3.extend_from_slice(&all_raw.to_le_bytes());
+    let mut meta = vec![88u8];
+    let mut oh = vec![0u8; 96];
+    oh[..5].copy_from_slice(b"olean");
+    oh[5] = 2;
+    meta.extend_from_slice(&oh);
+    meta.push(1); // obj_count = 1
+    meta.extend_from_slice(&[0, 0, 0, 0]); // ext=0, t0=0, t1=0, nshapes=0
+    let tokens = vec![246u8]; // TAG_ARRAY
+    let arr_lens = vec![0x80, 0x80, 0x80, 0x80, 0x07]; // ~1.8e9 elems
+    let mut streams: Vec<Vec<u8>> = vec![Vec::new(); 26];
+    streams[0] = meta;
+    streams[1] = tokens;
+    streams[18] = arr_lens;
+    streams[13] = vec![0]; // shared_bits
+    for s in &streams {
+        bomb3.push(s.len() as u8);
+    }
+    for s in &streams {
+        bomb3.push(s.len() as u8);
+    }
+    for s in &streams {
+        bomb3.extend_from_slice(s);
+    }
+    assert!(matches!(
+        decompress_segments(&bomb3, &[], DecompressOptions::default()),
+        Err(Error::CorruptData(_))
+    ));
+}
+
+#[test]
+fn cli_end_to_end_bundle_and_ref() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_oleanz"));
+    let tmp = std::env::temp_dir().join(format!("oleanz_cli_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let (p0, r0) = make_synthetic_olean(0x100_0000_0000, true);
+    let (p1, _) = make_synthetic_olean(0x200_0000_0000, true);
+    let (mut p2, _) = make_synthetic_olean(0x300_0000_0000, true);
+    p2[88..96].copy_from_slice(&r0.to_le_bytes());
+
+    let f0 = tmp.join("Demo.olean");
+    let f1 = tmp.join("Demo.olean.server");
+    let f2 = tmp.join("Demo.olean.private");
+    fs::write(&f0, &p0).unwrap();
+    fs::write(&f1, &p1).unwrap();
+    fs::write(&f2, &p2).unwrap();
+
+    let arch = tmp.join("Demo.oleanz");
+    let st = Command::new(&bin)
+        .args(["compress", f0.to_str().unwrap(), "-o", arch.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let st = Command::new(&bin)
+        .args(["verify", arch.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let out_dir = tmp.join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let st = Command::new(&bin)
+        .args([
+            "decompress",
+            arch.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert_eq!(fs::read(out_dir.join("Demo.olean")).unwrap(), p0);
+    assert_eq!(fs::read(out_dir.join("Demo.olean.server")).unwrap(), p1);
+    assert_eq!(fs::read(out_dir.join("Demo.olean.private")).unwrap(), p2);
+
+    // Directory batch compress & decompress
+    let batch_in = tmp.join("batch_in/Pkg");
+    let batch_z = tmp.join("batch_z");
+    let batch_out = tmp.join("batch_out");
+    fs::create_dir_all(&batch_in).unwrap();
+    fs::write(batch_in.join("Mod.olean"), &p0).unwrap();
+    fs::write(batch_in.join("Mod.olean.server"), &p1).unwrap();
+    fs::write(batch_in.join("Mod.olean.private"), &p2).unwrap();
+    let st = Command::new(&bin)
+        .args([
+            "compress",
+            tmp.join("batch_in").to_str().unwrap(),
+            "-o",
+            batch_z.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let st = Command::new(&bin)
+        .args([
+            "decompress",
+            batch_z.to_str().unwrap(),
+            "-o",
+            batch_out.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert_eq!(fs::read(batch_out.join("Pkg/Mod.olean")).unwrap(), p0);
+    assert_eq!(fs::read(batch_out.join("Pkg/Mod.olean.server")).unwrap(), p1);
+    assert_eq!(fs::read(batch_out.join("Pkg/Mod.olean.private")).unwrap(), p2);
+
+    // Without --force, decompressing again fails
+    let st = Command::new(&bin)
+        .args([
+            "decompress",
+            arch.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(!st.success());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(feature = "xz")]
+#[test]
+fn roundtrip_xz_backend() {
+    let (raw, _) = make_synthetic_olean(0x5_0000_0000, true);
+    let arch = compress_segments(
+        &[SegmentInput {
+            kind: SegmentKind::Olean,
+            data: &raw,
+        }],
+        &[],
+        CompressOptions {
+            mode: TransformMode::S11,
+            backend: Backend::Xz,
+            level: 6,
+        },
+    )
+    .unwrap();
+    let dec = decompress_segments(&arch, &[], DecompressOptions::default()).unwrap();
+    assert_eq!(dec[0].data, raw);
+}

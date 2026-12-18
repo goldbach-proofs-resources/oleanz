@@ -1,0 +1,1146 @@
+use clap::{Parser, Subcommand, ValueEnum};
+use oleanz::{
+    compress_segments, decompress_segments, hex_bytes, inspect, verify, ArchiveMode, Backend,
+    CompressOptions, DecompressOptions, Error, Result, SegmentInput, SegmentKind, TransformMode,
+    DEFAULT_MAX_EXPANDED_BYTES, STREAM_NAMES,
+};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Parser)]
+#[command(
+    name = "oleanz",
+    version,
+    about = "Bit-exact lossless compressor for Lean 4 .olean artifacts"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliMode {
+    /// Role-split + 2-tier hot-4096 + per-role MRU-64 (default, best ratio).
+    S11,
+    /// Role-split + 2-tier hot-4096 + absolute shared_id (no MRU, simpler).
+    S4,
+}
+
+impl From<CliMode> for TransformMode {
+    fn from(m: CliMode) -> Self {
+        match m {
+            CliMode::S11 => TransformMode::S11,
+            CliMode::S4 => TransformMode::S4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliBackend {
+    Zstd,
+    Xz,
+    None,
+}
+
+impl From<CliBackend> for Backend {
+    fn from(b: CliBackend) -> Self {
+        match b {
+            CliBackend::Zstd => Backend::Zstd,
+            CliBackend::Xz => Backend::Xz,
+            CliBackend::None => Backend::None,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Compress one .olean (auto-bundling .server/.private when present), explicit files, or a directory.
+    #[command(alias = "c")]
+    Compress {
+        /// Input file(s) or a single directory (with -r / auto-detected).
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Output archive file (or output directory when compressing a directory).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Do not auto-bundle sibling .olean.server and .olean.private files.
+        #[arg(long)]
+        single: bool,
+        /// Read-only parent .olean context file(s) (must be supplied again on decompress).
+        #[arg(long = "ref")]
+        refs: Vec<PathBuf>,
+        /// Transform mode.
+        #[arg(long, value_enum, default_value_t = CliMode::S11)]
+        mode: CliMode,
+        /// Shorthand for --mode s4 (no MRU).
+        #[arg(long)]
+        fast: bool,
+        /// Entropy/LZ backend.
+        #[arg(long, value_enum, default_value_t = CliBackend::Zstd)]
+        backend: CliBackend,
+        /// Backend compression level (default: 4 for zstd, 6 for xz).
+        #[arg(short, long)]
+        level: Option<i32>,
+        /// Overwrite existing output files.
+        #[arg(short, long)]
+        force: bool,
+        /// Worker threads for directory batch mode (default: available cores, max 16).
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
+        /// Suppress summary output.
+        #[arg(short, long)]
+        quiet: bool,
+    },
+
+    /// Decompress an .oleanz archive (or directory of .oleanz archives) with SHA-256 verification.
+    #[command(alias = "d")]
+    Decompress {
+        /// Input .oleanz file or directory.
+        input: PathBuf,
+        /// Output path: for a 3-part bundle, either the primary `Foo.olean` path or an existing directory.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Read-only parent .olean context file(s) required by archives created with --ref.
+        #[arg(long = "ref")]
+        refs: Vec<PathBuf>,
+        /// Maximum expanded bytes allowed per archive (default: 16 GiB).
+        #[arg(long, default_value_t = DEFAULT_MAX_EXPANDED_BYTES)]
+        max_size: u64,
+        /// Skip SHA-256 verification after decoding (not recommended).
+        #[arg(long)]
+        no_verify: bool,
+        /// Overwrite existing output files.
+        #[arg(short, long)]
+        force: bool,
+        /// Worker threads for directory batch mode.
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
+        /// Suppress summary output.
+        #[arg(short, long)]
+        quiet: bool,
+    },
+
+    /// Verify archive integrity by decoding in memory and checking every segment's SHA-256.
+    #[command(alias = "v")]
+    Verify {
+        /// Input .oleanz file(s).
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Read-only parent .olean context file(s) for single-archive --ref verification.
+        #[arg(long = "ref")]
+        refs: Vec<PathBuf>,
+        /// Maximum expanded bytes allowed per archive.
+        #[arg(long, default_value_t = DEFAULT_MAX_EXPANDED_BYTES)]
+        max_size: u64,
+    },
+
+    /// Print header metadata, segment SHA-256s, and per-stream compression breakdown.
+    #[command(alias = "i")]
+    Info {
+        /// Input .oleanz file.
+        input: PathBuf,
+    },
+
+    /// Benchmark oleanz (with full bit-exact round-trip verification) on a file or directory.
+    #[command(alias = "b")]
+    Bench {
+        /// Input .olean file (auto-bundled) or directory containing .olean modules.
+        input: PathBuf,
+        /// Do not auto-bundle sibling .server/.private.
+        #[arg(long)]
+        single: bool,
+        /// Read-only parent context file(s) (single-file mode only).
+        #[arg(long = "ref")]
+        refs: Vec<PathBuf>,
+        /// Transform mode.
+        #[arg(long, value_enum, default_value_t = CliMode::S11)]
+        mode: CliMode,
+        /// Shorthand for --mode s4.
+        #[arg(long)]
+        fast: bool,
+        /// Backend.
+        #[arg(long, value_enum, default_value_t = CliBackend::Zstd)]
+        backend: CliBackend,
+        /// Backend level (default: 4 for zstd, 6 for xz).
+        #[arg(short, long)]
+        level: Option<i32>,
+        /// Also benchmark raw zstd -4 baseline for comparison.
+        #[arg(long)]
+        compare_raw_zstd: bool,
+        /// Skip SHA-256 verification inside decompress timing (byte-equality is still checked outside timer).
+        #[arg(long)]
+        no_verify: bool,
+        /// Worker threads for directory benchmark.
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
+    },
+}
+
+fn default_threads(req: Option<usize>) -> usize {
+    req.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(16)
+    })
+    .max(1)
+}
+
+fn read_files(paths: &[PathBuf]) -> Result<Vec<Vec<u8>>> {
+    paths
+        .iter()
+        .map(|p| {
+            fs::read(p).map_err(|e| {
+                Error::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("{}: {e}", p.display()),
+                ))
+            })
+        })
+        .collect()
+}
+
+fn discover_input_group(inputs: &[PathBuf], single: bool) -> Result<Vec<PathBuf>> {
+    if inputs.len() > 1 || single {
+        return Ok(inputs.to_vec());
+    }
+    let p = &inputs[0];
+    let s = p.to_string_lossy();
+    if s.ends_with(".olean") {
+        let srv = PathBuf::from(format!("{s}.server"));
+        let prv = PathBuf::from(format!("{s}.private"));
+        let mut group = vec![p.clone()];
+        if srv.is_file() {
+            group.push(srv);
+        }
+        if prv.is_file() {
+            group.push(prv);
+        }
+        Ok(group)
+    } else {
+        Ok(vec![p.clone()])
+    }
+}
+
+fn write_atomic(path: &Path, data: &[u8], force: bool) -> Result<()> {
+    if !force && path.exists() {
+        return Err(Error::InvalidArgument(format!(
+            "output already exists (pass --force to overwrite): {}",
+            path.display()
+        )));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("oleanz");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let tmp = parent.join(format!(".{fname}.tmp.{pid}.{nanos}"));
+    let res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(data)?;
+        f.flush()?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::Io(e));
+    }
+    Ok(())
+}
+
+fn default_compress_output(first: &Path) -> PathBuf {
+    let s = first.to_string_lossy();
+    PathBuf::from(format!("{s}z"))
+}
+
+fn strip_oleanz_stem(name: &str) -> &str {
+    if let Some(st) = name.strip_suffix(".oleanz") {
+        st
+    } else if let Some(st) = name.strip_suffix(".olean.serverz") {
+        st
+    } else if let Some(st) = name.strip_suffix(".olean.privatez") {
+        st
+    } else if let Some(st) = name.strip_suffix(".olean.private.oleanz") {
+        st
+    } else if let Some(st) = name.strip_suffix(".olean.server.oleanz") {
+        st
+    } else {
+        name.strip_suffix(".z").unwrap_or(name)
+    }
+}
+
+fn resolve_decompress_targets(
+    input: &Path,
+    output: Option<&Path>,
+    kinds: &[SegmentKind],
+) -> Result<Vec<PathBuf>> {
+    if kinds.len() == 1 {
+        let target = if let Some(out) = output {
+            if out.is_dir() {
+                let fname = input
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| Error::InvalidArgument("invalid input filename".into()))?;
+                out.join(format!("{}{}", strip_oleanz_stem(fname), kinds[0].suffix()))
+            } else {
+                out.to_path_buf()
+            }
+        } else {
+            let parent = input.parent().unwrap_or_else(|| Path::new(""));
+            let fname = input
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| Error::InvalidArgument("invalid input filename".into()))?;
+            parent.join(format!("{}{}", strip_oleanz_stem(fname), kinds[0].suffix()))
+        };
+        return Ok(vec![target]);
+    }
+
+    // Multi-segment bundle (e.g. .olean + .olean.server + .olean.private).
+    let base_stem_path = if let Some(out) = output {
+        if out.is_dir() {
+            let fname = input
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| Error::InvalidArgument("invalid input filename".into()))?;
+            out.join(strip_oleanz_stem(fname))
+        } else {
+            let s = out.to_string_lossy();
+            let trimmed = s.strip_suffix(".olean").unwrap_or(&s);
+            PathBuf::from(trimmed)
+        }
+    } else {
+        let parent = input.parent().unwrap_or_else(|| Path::new(""));
+        let fname = input
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| Error::InvalidArgument("invalid input filename".into()))?;
+        parent.join(strip_oleanz_stem(fname))
+    };
+
+    let base_str = base_stem_path.to_string_lossy();
+    let mut targets = Vec::with_capacity(kinds.len());
+    for (i, &k) in kinds.iter().enumerate() {
+        let cand = match k {
+            SegmentKind::Olean => PathBuf::from(format!("{base_str}.olean")),
+            SegmentKind::Server => PathBuf::from(format!("{base_str}.olean.server")),
+            SegmentKind::Private => PathBuf::from(format!("{base_str}.olean.private")),
+            SegmentKind::Other => PathBuf::from(format!("{base_str}.part{i}.bin")),
+        };
+        if targets.contains(&cand) {
+            targets.push(PathBuf::from(format!("{base_str}.part{i}{}", k.suffix())));
+        } else {
+            targets.push(cand);
+        }
+    }
+    Ok(targets)
+}
+
+fn collect_olean_modules(root: &Path, single: bool) -> Result<Vec<(String, PathBuf, Vec<PathBuf>)>> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in fs::read_dir(&d)? {
+            let p = entry?.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() {
+                let s = p.to_string_lossy();
+                if single {
+                    if s.ends_with(".olean")
+                        || s.ends_with(".olean.server")
+                        || s.ends_with(".olean.private")
+                    {
+                        files.push(p);
+                    }
+                } else if s.ends_with(".olean") {
+                    files.push(p);
+                }
+            }
+        }
+    }
+    files.sort();
+    let mut out = Vec::with_capacity(files.len());
+    for p in files {
+        let rel = p.strip_prefix(root).unwrap_or(&p).to_path_buf();
+        let pkg = rel
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .unwrap_or_else(|| "other".into());
+        let group = discover_input_group(&[p], single)?;
+        out.push((pkg, rel, group));
+    }
+    Ok(out)
+}
+
+fn collect_archives(root: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in fs::read_dir(&d)? {
+            let p = entry?.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() {
+                let s = p.to_string_lossy();
+                if s.ends_with(".oleanz") || s.ends_with(".serverz") || s.ends_with(".privatez") {
+                    let rel = p.strip_prefix(root).unwrap_or(&p).to_path_buf();
+                    out.push((rel, p));
+                }
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn fmt_mib(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MiB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    match cli.cmd {
+        Cmd::Compress {
+            inputs,
+            output,
+            single,
+            refs,
+            mode,
+            fast,
+            backend,
+            level,
+            force,
+            threads,
+            quiet,
+        } => {
+            let backend: Backend = backend.into();
+            let opts = CompressOptions {
+                mode: if fast { TransformMode::S4 } else { mode.into() },
+                backend,
+                level: level.unwrap_or_else(|| backend.default_level()),
+            };
+
+            if inputs.len() == 1 && inputs[0].is_dir() {
+                if !refs.is_empty() {
+                    return Err(Error::InvalidArgument(
+                        "--ref cannot be used in directory batch mode".into(),
+                    ));
+                }
+                let root = &inputs[0];
+                let out_root = output.ok_or_else(|| {
+                    Error::InvalidArgument(
+                        "--output <dir> is required when compressing a directory".into(),
+                    )
+                })?;
+                let modules = collect_olean_modules(root, single)?;
+                let nt = default_threads(threads);
+                let idx = AtomicUsize::new(0);
+                let totals = Mutex::new((0u64, 0u64, 0usize, 0usize));
+                let first_err: Mutex<Option<Error>> = Mutex::new(None);
+                let t0 = Instant::now();
+                std::thread::scope(|sc| {
+                    for _ in 0..nt {
+                        sc.spawn(|| loop {
+                            if first_err.lock().unwrap().is_some() {
+                                break;
+                            }
+                            let i = idx.fetch_add(1, Ordering::Relaxed);
+                            if i >= modules.len() {
+                                break;
+                            }
+                            let (_, rel, group) = &modules[i];
+                            let res = (|| -> Result<(u64, u64, usize)> {
+                                let bufs = read_files(group)?;
+                                let segs: Vec<SegmentInput<'_>> = group
+                                    .iter()
+                                    .zip(bufs.iter())
+                                    .map(|(p, b)| SegmentInput {
+                                        kind: SegmentKind::from_filename(&p.to_string_lossy()),
+                                        data: b.as_slice(),
+                                    })
+                                    .collect();
+                                let raw_sz: u64 = bufs.iter().map(|b| b.len() as u64).sum();
+                                let arch = compress_segments(&segs, &[], opts)?;
+                                let dst = out_root.join(format!("{}z", rel.to_string_lossy()));
+                                write_atomic(&dst, &arch, force)?;
+                                Ok((raw_sz, arch.len() as u64, group.len()))
+                            })();
+                            match res {
+                                Ok((r, c, nf)) => {
+                                    let mut g = totals.lock().unwrap();
+                                    g.0 += r;
+                                    g.1 += c;
+                                    g.2 += 1;
+                                    g.3 += nf;
+                                }
+                                Err(e) => {
+                                    let mut fe = first_err.lock().unwrap();
+                                    if fe.is_none() {
+                                        *fe = Some(e);
+                                    }
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+                if let Some(e) = first_err.into_inner().unwrap() {
+                    return Err(e);
+                }
+                let (raw_sz, comp_sz, nm, nf) = totals.into_inner().unwrap();
+                if !quiet {
+                    let ratio = if comp_sz > 0 {
+                        raw_sz as f64 / comp_sz as f64
+                    } else {
+                        1.0
+                    };
+                    println!(
+                        "Compressed {nm} archive(s) ({nf} files): {} -> {} ({ratio:.2}x) in {:.2}s ({nt} threads)",
+                        fmt_mib(raw_sz),
+                        fmt_mib(comp_sz),
+                        t0.elapsed().as_secs_f64()
+                    );
+                }
+                return Ok(());
+            }
+
+            let group = discover_input_group(&inputs, single)?;
+            let out_path = output.unwrap_or_else(|| default_compress_output(&group[0]));
+            let t0 = Instant::now();
+            let bufs = read_files(&group)?;
+            let ref_bufs = read_files(&refs)?;
+            let ref_slices: Vec<&[u8]> = ref_bufs.iter().map(|b| b.as_slice()).collect();
+            let segs: Vec<SegmentInput<'_>> = group
+                .iter()
+                .zip(bufs.iter())
+                .map(|(p, b)| SegmentInput {
+                    kind: SegmentKind::from_filename(&p.to_string_lossy()),
+                    data: b.as_slice(),
+                })
+                .collect();
+            let raw_sz: u64 = bufs.iter().map(|b| b.len() as u64).sum();
+            let arch = compress_segments(&segs, &ref_slices, opts)?;
+            write_atomic(&out_path, &arch, force)?;
+            if !quiet {
+                let ratio = raw_sz as f64 / arch.len() as f64;
+                let info = inspect(&arch)?;
+                println!(
+                    "{} ({} seg{}) -> {} [{} {}:{}]: {} -> {} ({ratio:.2}x) in {:.1} ms",
+                    group[0].display(),
+                    group.len(),
+                    if group.len() == 1 { "" } else { "s" },
+                    out_path.display(),
+                    info.mode.name(),
+                    info.backend.name(),
+                    opts.level,
+                    fmt_mib(raw_sz),
+                    fmt_mib(arch.len() as u64),
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
+
+        Cmd::Decompress {
+            input,
+            output,
+            refs,
+            max_size,
+            no_verify,
+            force,
+            threads,
+            quiet,
+        } => {
+            let opts = DecompressOptions {
+                max_expanded_bytes: max_size,
+                verify_checksum: !no_verify,
+            };
+            if input.is_dir() {
+                if !refs.is_empty() {
+                    return Err(Error::InvalidArgument(
+                        "--ref cannot be used in directory batch mode".into(),
+                    ));
+                }
+                let out_root = output.ok_or_else(|| {
+                    Error::InvalidArgument(
+                        "--output <dir> is required when decompressing a directory".into(),
+                    )
+                })?;
+                let archives = collect_archives(&input)?;
+                let nt = default_threads(threads);
+                let idx = AtomicUsize::new(0);
+                let totals = Mutex::new((0u64, 0u64, 0usize));
+                let first_err: Mutex<Option<Error>> = Mutex::new(None);
+                let t0 = Instant::now();
+                std::thread::scope(|sc| {
+                    for _ in 0..nt {
+                        sc.spawn(|| loop {
+                            if first_err.lock().unwrap().is_some() {
+                                break;
+                            }
+                            let i = idx.fetch_add(1, Ordering::Relaxed);
+                            if i >= archives.len() {
+                                break;
+                            }
+                            let (rel, path) = &archives[i];
+                            let res = (|| -> Result<(u64, u64, usize)> {
+                                let raw = fs::read(path)?;
+                                let segs = decompress_segments(&raw, &[], opts)?;
+                                let kinds: Vec<SegmentKind> = segs.iter().map(|s| s.kind).collect();
+                                let out_dir = out_root
+                                    .join(rel.parent().unwrap_or_else(|| Path::new("")));
+                                fs::create_dir_all(&out_dir)?;
+                                let targets =
+                                    resolve_decompress_targets(path, Some(&out_dir), &kinds)?;
+                                let mut exp = 0u64;
+                                // Write companions before primary .olean for atomic visibility.
+                                for (t, seg) in targets.iter().zip(segs.iter()).rev() {
+                                    write_atomic(t, &seg.data, force)?;
+                                    exp += seg.data.len() as u64;
+                                }
+                                Ok((raw.len() as u64, exp, segs.len()))
+                            })();
+                            match res {
+                                Ok((c, r, nf)) => {
+                                    let mut g = totals.lock().unwrap();
+                                    g.0 += c;
+                                    g.1 += r;
+                                    g.2 += nf;
+                                }
+                                Err(e) => {
+                                    let mut fe = first_err.lock().unwrap();
+                                    if fe.is_none() {
+                                        *fe = Some(e);
+                                    }
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+                if let Some(e) = first_err.into_inner().unwrap() {
+                    return Err(e);
+                }
+                let (comp_sz, exp_sz, nf) = totals.into_inner().unwrap();
+                if !quiet {
+                    println!(
+                        "Decompressed {} archive(s) ({nf} files): {} -> {} in {:.2}s ({nt} threads)",
+                        archives.len(),
+                        fmt_mib(comp_sz),
+                        fmt_mib(exp_sz),
+                        t0.elapsed().as_secs_f64()
+                    );
+                }
+                return Ok(());
+            }
+
+            let t0 = Instant::now();
+            let raw = fs::read(&input)?;
+            let ref_bufs = read_files(&refs)?;
+            let ref_slices: Vec<&[u8]> = ref_bufs.iter().map(|b| b.as_slice()).collect();
+            let segs = decompress_segments(&raw, &ref_slices, opts)?;
+            let kinds: Vec<SegmentKind> = segs.iter().map(|s| s.kind).collect();
+            let targets = resolve_decompress_targets(&input, output.as_deref(), &kinds)?;
+            if !force {
+                for t in &targets {
+                    if t.exists() {
+                        return Err(Error::InvalidArgument(format!(
+                            "output already exists (pass --force to overwrite): {}",
+                            t.display()
+                        )));
+                    }
+                }
+            }
+            let mut exp = 0u64;
+            for (t, seg) in targets.iter().zip(segs.iter()).rev() {
+                write_atomic(t, &seg.data, force)?;
+                exp += seg.data.len() as u64;
+            }
+            if !quiet {
+                println!(
+                    "{} -> {} ({} file{}): {} -> {} in {:.1} ms{}",
+                    input.display(),
+                    targets[0].display(),
+                    targets.len(),
+                    if targets.len() == 1 { "" } else { "s" },
+                    fmt_mib(raw.len() as u64),
+                    fmt_mib(exp),
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    if no_verify { " (unverified)" } else { " (sha256 ok)" }
+                );
+            }
+        }
+
+        Cmd::Verify {
+            inputs,
+            refs,
+            max_size,
+        } => {
+            if inputs.len() > 1 && !refs.is_empty() {
+                return Err(Error::InvalidArgument(
+                    "--ref is only supported when verifying a single archive".into(),
+                ));
+            }
+            let ref_bufs = read_files(&refs)?;
+            let ref_slices: Vec<&[u8]> = ref_bufs.iter().map(|b| b.as_slice()).collect();
+            for p in &inputs {
+                let raw = fs::read(p)?;
+                let info = verify(&raw, &ref_slices, max_size)?;
+                println!(
+                    "OK {} [{} {}] {} seg(s), {} -> {}",
+                    p.display(),
+                    info.mode.name(),
+                    info.backend.name(),
+                    info.segments.len(),
+                    fmt_mib(info.archive_bytes),
+                    fmt_mib(info.total_orig_bytes)
+                );
+            }
+        }
+
+        Cmd::Info { input } => {
+            let raw = fs::read(&input)?;
+            let info = inspect(&raw)?;
+            let ratio = info.total_orig_bytes as f64 / info.archive_bytes as f64;
+            println!("file:       {}", input.display());
+            println!("format:     OLNZ v{}", info.version);
+            println!("mode:       {}", info.mode.name());
+            println!("backend:    {}", info.backend.name());
+            println!("exceptions: {}", info.has_exceptions);
+            println!(
+                "size:       {} ({} B) -> {} ({} B), ratio {ratio:.2}x",
+                fmt_mib(info.total_orig_bytes),
+                info.total_orig_bytes,
+                fmt_mib(info.archive_bytes),
+                info.archive_bytes
+            );
+            if !info.refs.is_empty() {
+                println!("refs ({}):", info.refs.len());
+                for (i, r) in info.refs.iter().enumerate() {
+                    println!("  [{i}] {:>12} B  sha256={}", r.orig_len, hex_bytes(&r.sha256));
+                }
+            }
+            println!("segments ({}):", info.segments.len());
+            for (i, s) in info.segments.iter().enumerate() {
+                println!(
+                    "  [{i}] {:7} {:>12} B  sha256={}",
+                    s.kind.name(),
+                    s.orig_len,
+                    hex_bytes(&s.sha256)
+                );
+            }
+            if info.mode != ArchiveMode::RawFallback {
+                println!("streams:");
+                for st in &info.streams {
+                    if st.orig_len == 0 {
+                        continue;
+                    }
+                    let pct = 100.0 * st.comp_len as f64 / info.archive_bytes as f64;
+                    let name = STREAM_NAMES.get(st.index).copied().unwrap_or("?");
+                    println!(
+                        "  {:2} {:14} orig={:>10}  comp={:>9} ({:5.1}%){}",
+                        st.index,
+                        name,
+                        st.orig_len,
+                        st.comp_len,
+                        pct,
+                        if st.stored_raw { " [raw]" } else { "" }
+                    );
+                }
+            }
+        }
+
+        Cmd::Bench {
+            input,
+            single,
+            refs,
+            mode,
+            fast,
+            backend,
+            level,
+            compare_raw_zstd,
+            no_verify,
+            threads,
+        } => {
+            let backend: Backend = backend.into();
+            let opts = CompressOptions {
+                mode: if fast { TransformMode::S4 } else { mode.into() },
+                backend,
+                level: level.unwrap_or_else(|| backend.default_level()),
+            };
+            if input.is_file() {
+                let group = discover_input_group(&[input], single)?;
+                let bufs = read_files(&group)?;
+                let ref_bufs = read_files(&refs)?;
+                let ref_slices: Vec<&[u8]> = ref_bufs.iter().map(|b| b.as_slice()).collect();
+                let segs: Vec<SegmentInput<'_>> = group
+                    .iter()
+                    .zip(bufs.iter())
+                    .map(|(p, b)| SegmentInput {
+                        kind: SegmentKind::from_filename(&p.to_string_lossy()),
+                        data: b.as_slice(),
+                    })
+                    .collect();
+                let raw_sz: u64 = bufs.iter().map(|b| b.len() as u64).sum();
+                let tc = Instant::now();
+                let arch = compress_segments(&segs, &ref_slices, opts)?;
+                let tc_s = tc.elapsed().as_secs_f64();
+                let td = Instant::now();
+                let dec = decompress_segments(
+                    &arch,
+                    &ref_slices,
+                    DecompressOptions {
+                        verify_checksum: !no_verify,
+                        ..DecompressOptions::default()
+                    },
+                )?;
+                let td_s = td.elapsed().as_secs_f64();
+                for (orig, d) in bufs.iter().zip(dec.iter()) {
+                    if orig != &d.data {
+                        return Err(Error::CorruptData("round-trip byte mismatch"));
+                    }
+                }
+                let info = inspect(&arch)?;
+                let mb = raw_sz as f64 / 1_048_576.0;
+                println!(
+                    "{} ({} segs, {} ref): {} -> {} ({:.2}x) [{} {}:{}]  c={:.1} MB/s  d={:.1} MB/s  bit-exact=OK",
+                    group[0].display(),
+                    group.len(),
+                    refs.len(),
+                    fmt_mib(raw_sz),
+                    fmt_mib(arch.len() as u64),
+                    raw_sz as f64 / arch.len() as f64,
+                    info.mode.name(),
+                    info.backend.name(),
+                    opts.level,
+                    mb / tc_s,
+                    mb / td_s
+                );
+                if compare_raw_zstd {
+                    let mut concat = Vec::with_capacity(raw_sz as usize);
+                    for b in &bufs {
+                        concat.extend_from_slice(b);
+                    }
+                    let tr = Instant::now();
+                    let rz = zstd::bulk::compress(&concat, 4)
+                        .map_err(|e| Error::Codec(e.to_string()))?;
+                    let tr_s = tr.elapsed().as_secs_f64();
+                    let trd = Instant::now();
+                    let _ = zstd::bulk::decompress(&rz, concat.len())
+                        .map_err(|e| Error::Codec(e.to_string()))?;
+                    let trd_s = trd.elapsed().as_secs_f64();
+                    println!(
+                        "  raw zstd:4 baseline: {} ({:.2}x, oleanz is {:.2}x smaller)  c={:.1} MB/s  d={:.1} MB/s",
+                        fmt_mib(rz.len() as u64),
+                        raw_sz as f64 / rz.len() as f64,
+                        rz.len() as f64 / arch.len() as f64,
+                        mb / tr_s,
+                        mb / trd_s
+                    );
+                }
+                return Ok(());
+            }
+
+            if !refs.is_empty() {
+                return Err(Error::InvalidArgument(
+                    "--ref is only supported for single-file bench".into(),
+                ));
+            }
+            #[derive(Default, Clone)]
+            struct Agg {
+                mods: usize,
+                files: usize,
+                fallbacks: usize,
+                raw: u64,
+                comp: u64,
+                raw_z4: u64,
+                c_ns: u128,
+                d_ns: u128,
+                rz_c_ns: u128,
+                rz_d_ns: u128,
+            }
+            let modules = collect_olean_modules(&input, single)?;
+            let nt = default_threads(threads);
+            let idx = AtomicUsize::new(0);
+            let by_pkg: Mutex<BTreeMap<String, Agg>> = Mutex::new(BTreeMap::new());
+            let first_err: Mutex<Option<Error>> = Mutex::new(None);
+            let wall = Instant::now();
+            std::thread::scope(|sc| {
+                for _ in 0..nt {
+                    sc.spawn(|| {
+                        let mut local: BTreeMap<String, Agg> = BTreeMap::new();
+                        let mut zc = if compare_raw_zstd {
+                            Some(zstd::bulk::Compressor::new(4).unwrap())
+                        } else {
+                            None
+                        };
+                        let mut zd = if compare_raw_zstd {
+                            Some(zstd::bulk::Decompressor::new().unwrap())
+                        } else {
+                            None
+                        };
+                        loop {
+                            if first_err.lock().unwrap().is_some() {
+                                break;
+                            }
+                            let i = idx.fetch_add(1, Ordering::Relaxed);
+                            if i >= modules.len() {
+                                break;
+                            }
+                            let (pkg, _, group) = &modules[i];
+                            let res = (|| -> Result<Agg> {
+                                let bufs = read_files(group)?;
+                                let segs: Vec<SegmentInput<'_>> = group
+                                    .iter()
+                                    .zip(bufs.iter())
+                                    .map(|(p, b)| SegmentInput {
+                                        kind: SegmentKind::from_filename(&p.to_string_lossy()),
+                                        data: b.as_slice(),
+                                    })
+                                    .collect();
+                                let raw_sz: u64 = bufs.iter().map(|b| b.len() as u64).sum();
+                                let tc = Instant::now();
+                                let arch = compress_segments(&segs, &[], opts)?;
+                                let c_ns = tc.elapsed().as_nanos();
+                                let td = Instant::now();
+                                let dec = decompress_segments(
+                                    &arch,
+                                    &[],
+                                    DecompressOptions {
+                                        verify_checksum: !no_verify,
+                                        ..DecompressOptions::default()
+                                    },
+                                )?;
+                                let d_ns = td.elapsed().as_nanos();
+                                for (orig, d) in bufs.iter().zip(dec.iter()) {
+                                    if orig != &d.data {
+                                        return Err(Error::CorruptData(
+                                            "round-trip byte mismatch",
+                                        ));
+                                    }
+                                }
+                                let info = inspect(&arch)?;
+                                let mut a = Agg {
+                                    mods: 1,
+                                    files: group.len(),
+                                    fallbacks: usize::from(info.mode == ArchiveMode::RawFallback),
+                                    raw: raw_sz,
+                                    comp: arch.len() as u64,
+                                    c_ns,
+                                    d_ns,
+                                    ..Agg::default()
+                                };
+                                if let (Some(c), Some(d)) = (zc.as_mut(), zd.as_mut()) {
+                                    let mut concat = Vec::with_capacity(raw_sz as usize);
+                                    for b in &bufs {
+                                        concat.extend_from_slice(b);
+                                    }
+                                    let tr = Instant::now();
+                                    let rz = c
+                                        .compress(&concat)
+                                        .map_err(|e| Error::Codec(e.to_string()))?;
+                                    a.rz_c_ns = tr.elapsed().as_nanos();
+                                    let trd = Instant::now();
+                                    let mut tmp = Vec::with_capacity(concat.len());
+                                    d.decompress_to_buffer(&rz, &mut tmp)
+                                        .map_err(|e| Error::Codec(e.to_string()))?;
+                                    a.rz_d_ns = trd.elapsed().as_nanos();
+                                    a.raw_z4 = rz.len() as u64;
+                                }
+                                Ok(a)
+                            })();
+                            match res {
+                                Ok(v) => {
+                                    let a = local.entry(pkg.clone()).or_default();
+                                    a.mods += v.mods;
+                                    a.files += v.files;
+                                    a.fallbacks += v.fallbacks;
+                                    a.raw += v.raw;
+                                    a.comp += v.comp;
+                                    a.raw_z4 += v.raw_z4;
+                                    a.c_ns += v.c_ns;
+                                    a.d_ns += v.d_ns;
+                                    a.rz_c_ns += v.rz_c_ns;
+                                    a.rz_d_ns += v.rz_d_ns;
+                                }
+                                Err(e) => {
+                                    let mut fe = first_err.lock().unwrap();
+                                    if fe.is_none() {
+                                        *fe = Some(e);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        let mut g = by_pkg.lock().unwrap();
+                        for (k, v) in local {
+                            let a = g.entry(k).or_default();
+                            a.mods += v.mods;
+                            a.files += v.files;
+                            a.fallbacks += v.fallbacks;
+                            a.raw += v.raw;
+                            a.comp += v.comp;
+                            a.raw_z4 += v.raw_z4;
+                            a.c_ns += v.c_ns;
+                            a.d_ns += v.d_ns;
+                            a.rz_c_ns += v.rz_c_ns;
+                            a.rz_d_ns += v.rz_d_ns;
+                        }
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(e);
+            }
+            let g = by_pkg.into_inner().unwrap();
+            let mut rows: Vec<(String, Agg)> = g.into_iter().collect();
+            rows.sort_by_key(|a| std::cmp::Reverse(a.1.raw));
+            let mut tot = Agg::default();
+            let m = 1_048_576.0;
+            println!(
+                "Benchmark [{} {}:{}, single={single}, threads={nt}]:",
+                opts.mode.name(),
+                opts.backend.name(),
+                opts.level
+            );
+            if compare_raw_zstd {
+                println!(
+                    "{:14} {:>5} {:>5} {:>4} {:>10} {:>10} {:>7} {:>10} {:>7} {:>7}",
+                    "pkg", "mods", "files", "fb", "raw_MiB", "rz4_MiB", "rz4_x", "out_MiB", "ratio", "vs_rz4"
+                );
+            } else {
+                println!(
+                    "{:14} {:>5} {:>5} {:>4} {:>10} {:>10} {:>7}",
+                    "pkg", "mods", "files", "fb", "raw_MiB", "out_MiB", "ratio"
+                );
+            }
+            for (k, v) in &rows {
+                tot.mods += v.mods;
+                tot.files += v.files;
+                tot.fallbacks += v.fallbacks;
+                tot.raw += v.raw;
+                tot.comp += v.comp;
+                tot.raw_z4 += v.raw_z4;
+                tot.c_ns += v.c_ns;
+                tot.d_ns += v.d_ns;
+                tot.rz_c_ns += v.rz_c_ns;
+                tot.rz_d_ns += v.rz_d_ns;
+                if v.raw < 1_000_000 {
+                    continue;
+                }
+                if compare_raw_zstd {
+                    println!(
+                        "{:14} {:5} {:5} {:4} {:10.2} {:10.2} {:6.2}x {:10.2} {:6.2}x {:6.2}x",
+                        k,
+                        v.mods,
+                        v.files,
+                        v.fallbacks,
+                        v.raw as f64 / m,
+                        v.raw_z4 as f64 / m,
+                        v.raw as f64 / v.raw_z4 as f64,
+                        v.comp as f64 / m,
+                        v.raw as f64 / v.comp as f64,
+                        v.raw_z4 as f64 / v.comp as f64
+                    );
+                } else {
+                    println!(
+                        "{:14} {:5} {:5} {:4} {:10.2} {:10.2} {:6.2}x",
+                        k,
+                        v.mods,
+                        v.files,
+                        v.fallbacks,
+                        v.raw as f64 / m,
+                        v.comp as f64 / m,
+                        v.raw as f64 / v.comp as f64
+                    );
+                }
+            }
+            if compare_raw_zstd {
+                println!(
+                    "{:14} {:5} {:5} {:4} {:10.2} {:10.2} {:6.2}x {:10.2} {:6.2}x {:6.2}x",
+                    "TOTAL",
+                    tot.mods,
+                    tot.files,
+                    tot.fallbacks,
+                    tot.raw as f64 / m,
+                    tot.raw_z4 as f64 / m,
+                    tot.raw as f64 / tot.raw_z4 as f64,
+                    tot.comp as f64 / m,
+                    tot.raw as f64 / tot.comp as f64,
+                    tot.raw_z4 as f64 / tot.comp as f64
+                );
+            } else {
+                println!(
+                    "{:14} {:5} {:5} {:4} {:10.2} {:10.2} {:6.2}x",
+                    "TOTAL",
+                    tot.mods,
+                    tot.files,
+                    tot.fallbacks,
+                    tot.raw as f64 / m,
+                    tot.comp as f64 / m,
+                    tot.raw as f64 / tot.comp as f64
+                );
+            }
+            let raw_mb = tot.raw as f64 / m;
+            println!(
+                "bytes: raw={} out={} bit-exact=OK (all {} files matched) wall={:.2}s",
+                tot.raw,
+                tot.comp,
+                tot.files,
+                wall.elapsed().as_secs_f64()
+            );
+            println!(
+                "1-thread equiv MB/s: oleanz c={:.1} d={:.1}{}",
+                raw_mb / (tot.c_ns as f64 / 1e9),
+                raw_mb / (tot.d_ns as f64 / 1e9),
+                if compare_raw_zstd {
+                    format!(
+                        " | raw zstd:4 c={:.1} d={:.1}",
+                        raw_mb / (tot.rz_c_ns as f64 / 1e9),
+                        raw_mb / (tot.rz_d_ns as f64 / 1e9)
+                    )
+                } else {
+                    String::new()
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
