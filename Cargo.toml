@@ -1,6 +1,6 @@
 [package]
 name = "oleanz"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Specialized bit-exact lossless compressor and decompressor for Lean 4 .olean artifacts"
 readme = "README.md"

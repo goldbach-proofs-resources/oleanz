@@ -1,12 +1,12 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use oleanz::{
-    compress_segments, decompress_segments, hex_bytes, inspect, verify, ArchiveMode, Backend,
-    CompressOptions, DecompressOptions, Error, Result, SegmentInput, SegmentKind, TransformMode,
-    DEFAULT_MAX_EXPANDED_BYTES, STREAM_NAMES,
+    compress_segments, compress_segments_to_writer, decompress_segments, hex_bytes, inspect,
+    verify, ArchiveMode, Backend, CompressOptions, DecompressOptions, Error, Result, SegmentInput,
+    SegmentKind, TransformMode, DEFAULT_MAX_EXPANDED_BYTES, STREAM_NAMES,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -228,7 +228,10 @@ fn discover_input_group(inputs: &[PathBuf], single: bool) -> Result<Vec<PathBuf>
     }
 }
 
-fn write_atomic(path: &Path, data: &[u8], force: bool) -> Result<()> {
+fn write_atomic_with<T, F>(path: &Path, force: bool, f: F) -> Result<T>
+where
+    F: FnOnce(&mut BufWriter<File>) -> Result<T>,
+{
     if !force && path.exists() {
         return Err(Error::InvalidArgument(format!(
             "output already exists (pass --force to overwrite): {}",
@@ -254,18 +257,26 @@ fn write_atomic(path: &Path, data: &[u8], force: bool) -> Result<()> {
         .unwrap_or(0);
     let pid = std::process::id();
     let tmp = parent.join(format!(".{fname}.tmp.{pid}.{nanos}"));
-    let res = (|| -> std::io::Result<()> {
-        let mut f = File::create(&tmp)?;
-        f.write_all(data)?;
-        f.flush()?;
+    let res = (|| -> Result<T> {
+        let file = File::create(&tmp)?;
+        let mut bw = BufWriter::with_capacity(256 * 1024, file);
+        let val = f(&mut bw)?;
+        bw.flush()?;
+        drop(bw);
         fs::rename(&tmp, path)?;
-        Ok(())
+        Ok(val)
     })();
-    if let Err(e) = res {
+    if res.is_err() {
         let _ = fs::remove_file(&tmp);
-        return Err(Error::Io(e));
     }
-    Ok(())
+    res
+}
+
+fn write_atomic(path: &Path, data: &[u8], force: bool) -> Result<()> {
+    write_atomic_with(path, force, |bw| {
+        bw.write_all(data)?;
+        Ok(())
+    })
 }
 
 fn default_compress_output(first: &Path) -> PathBuf {
@@ -487,10 +498,11 @@ fn run(cli: Cli) -> Result<()> {
                                     })
                                     .collect();
                                 let raw_sz: u64 = bufs.iter().map(|b| b.len() as u64).sum();
-                                let arch = compress_segments(&segs, &[], opts)?;
                                 let dst = out_root.join(format!("{}z", rel.to_string_lossy()));
-                                write_atomic(&dst, &arch, force)?;
-                                Ok((raw_sz, arch.len() as u64, group.len()))
+                                let (arch_len, _, _) = write_atomic_with(&dst, force, |bw| {
+                                    compress_segments_to_writer(&segs, &[], opts, bw)
+                                })?;
+                                Ok((raw_sz, arch_len, group.len()))
                             })();
                             match res {
                                 Ok((r, c, nf)) => {
@@ -546,22 +558,22 @@ fn run(cli: Cli) -> Result<()> {
                 })
                 .collect();
             let raw_sz: u64 = bufs.iter().map(|b| b.len() as u64).sum();
-            let arch = compress_segments(&segs, &ref_slices, opts)?;
-            write_atomic(&out_path, &arch, force)?;
+            let (arch_len, used_mode, used_backend) = write_atomic_with(&out_path, force, |bw| {
+                compress_segments_to_writer(&segs, &ref_slices, opts, bw)
+            })?;
             if !quiet {
-                let ratio = raw_sz as f64 / arch.len() as f64;
-                let info = inspect(&arch)?;
+                let ratio = raw_sz as f64 / arch_len as f64;
                 println!(
                     "{} ({} seg{}) -> {} [{} {}:{}]: {} -> {} ({ratio:.2}x) in {:.1} ms",
                     group[0].display(),
                     group.len(),
                     if group.len() == 1 { "" } else { "s" },
                     out_path.display(),
-                    info.mode.name(),
-                    info.backend.name(),
+                    used_mode.name(),
+                    used_backend.name(),
                     opts.level,
                     fmt_mib(raw_sz),
-                    fmt_mib(arch.len() as u64),
+                    fmt_mib(arch_len),
                     t0.elapsed().as_secs_f64() * 1000.0
                 );
             }
@@ -733,6 +745,9 @@ fn run(cli: Cli) -> Result<()> {
             println!("mode:       {}", info.mode.name());
             println!("backend:    {}", info.backend.name());
             println!("exceptions: {}", info.has_exceptions);
+            if info.mpz_adaptive {
+                println!("mpz_codec:  adaptive (chunked bitplane/zero-skip/raw)");
+            }
             println!(
                 "size:       {} ({} B) -> {} ({} B), ratio {ratio:.2}x",
                 fmt_mib(info.total_orig_bytes),

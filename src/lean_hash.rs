@@ -132,7 +132,9 @@ impl SemState {
             buf[..k].copy_from_slice(&limbs[..k]);
             self.flags[id] |= F_MPZ;
             self.mpz_lo[id] = u64::from_le_bytes(buf);
-            self.mpz_small[id] = limbs[k..].iter().all(|&x| x == 0);
+            // Scan in reverse: normalized little-endian MPZs have non-zero high limbs,
+            // so reverse scan short-circuits in O(1) instead of walking megabytes of low zero limbs.
+            self.mpz_small[id] = limbs[k..].iter().rev().all(|&x| x == 0);
         }
     }
 
