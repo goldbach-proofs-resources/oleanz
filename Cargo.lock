@@ -222,9 +222,10 @@ dependencies = [
 
 [[package]]
 name = "oleanz"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
+ "libc",
  "rustc-hash",
  "sha2",
  "xz2",

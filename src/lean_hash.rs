@@ -123,6 +123,24 @@ impl SemState {
     }
 
     #[inline(always)]
+    pub fn record_mpz_summary(
+        &mut self,
+        id: usize,
+        gmp: bool,
+        meta8: &[u8],
+        lo8: u64,
+        high_all_zero: bool,
+    ) {
+        let cnt = i32::from_le_bytes([meta8[4], meta8[5], meta8[6], meta8[7]]);
+        let neg = if gmp { cnt < 0 } else { meta8[0] != 0 };
+        if !neg {
+            self.flags[id] |= F_MPZ;
+            self.mpz_lo[id] = lo8;
+            self.mpz_small[id] = high_all_zero;
+        }
+    }
+
+    #[inline(always)]
     pub fn record_mpz(&mut self, id: usize, gmp: bool, meta8: &[u8], limbs: &[u8]) {
         let cnt = i32::from_le_bytes([meta8[4], meta8[5], meta8[6], meta8[7]]);
         let neg = if gmp { cnt < 0 } else { meta8[0] != 0 };
@@ -130,11 +148,12 @@ impl SemState {
             let mut buf = [0u8; 8];
             let k = limbs.len().min(8);
             buf[..k].copy_from_slice(&limbs[..k]);
-            self.flags[id] |= F_MPZ;
-            self.mpz_lo[id] = u64::from_le_bytes(buf);
             // Scan in reverse: normalized little-endian MPZs have non-zero high limbs,
             // so reverse scan short-circuits in O(1) instead of walking megabytes of low zero limbs.
-            self.mpz_small[id] = limbs[k..].iter().rev().all(|&x| x == 0);
+            let high_all_zero = limbs[k..].iter().rev().all(|&x| x == 0);
+            self.flags[id] |= F_MPZ;
+            self.mpz_lo[id] = u64::from_le_bytes(buf);
+            self.mpz_small[id] = high_all_zero;
         }
     }
 

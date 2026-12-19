@@ -1,12 +1,14 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use oleanz::{
-    compress_segments, compress_segments_to_writer, decompress_segments, hex_bytes, inspect,
-    verify, ArchiveMode, Backend, CompressOptions, DecompressOptions, Error, Result, SegmentInput,
+    compress_segments, compress_segments_to_writer, decompress_segments,
+    decompress_segments_to_writers, hex_bytes, inspect, inspect_header, verify_with_opts,
+    ArchiveMode, Backend, CompressOptions, DecompressOptions, Error, Result, SegmentInput,
     SegmentKind, TransformMode, DEFAULT_MAX_EXPANDED_BYTES, STREAM_NAMES,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,15 +28,18 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum CliMode {
-    /// Role-split + 2-tier hot-4096 + per-role MRU-64 (default, best ratio).
+    /// v0.3.0 default: fixed 1B MRU + curried spine predictor + varint-split + selective Gray MPZ.
+    S12,
+    /// v0.1/v0.2 compatible: role-split + 2-tier hot-4096 + per-role MRU-64.
     S11,
-    /// Role-split + 2-tier hot-4096 + absolute shared_id (no MRU, simpler).
+    /// v0.1/v0.2 compatible: role-split + 2-tier hot-4096 + absolute shared_id (no MRU, simpler).
     S4,
 }
 
 impl From<CliMode> for TransformMode {
     fn from(m: CliMode) -> Self {
         match m {
+            CliMode::S12 => TransformMode::S12,
             CliMode::S11 => TransformMode::S11,
             CliMode::S4 => TransformMode::S4,
         }
@@ -76,7 +81,7 @@ enum Cmd {
         #[arg(long = "ref")]
         refs: Vec<PathBuf>,
         /// Transform mode.
-        #[arg(long, value_enum, default_value_t = CliMode::S11)]
+        #[arg(long, value_enum, default_value_t = CliMode::S12)]
         mode: CliMode,
         /// Shorthand for --mode s4 (no MRU).
         #[arg(long)]
@@ -90,7 +95,7 @@ enum Cmd {
         /// Overwrite existing output files.
         #[arg(short, long)]
         force: bool,
-        /// Worker threads for directory batch mode (default: available cores, max 16).
+        /// Worker threads (single-file intra-file parallelism or directory batch workers).
         #[arg(short = 'j', long)]
         threads: Option<usize>,
         /// Suppress summary output.
@@ -118,7 +123,7 @@ enum Cmd {
         /// Overwrite existing output files.
         #[arg(short, long)]
         force: bool,
-        /// Worker threads for directory batch mode.
+        /// Worker threads (single-file intra-file parallelism or directory batch workers).
         #[arg(short = 'j', long)]
         threads: Option<usize>,
         /// Suppress summary output.
@@ -126,7 +131,7 @@ enum Cmd {
         quiet: bool,
     },
 
-    /// Verify archive integrity by decoding in memory and checking every segment's SHA-256.
+    /// Verify archive integrity by streaming decode and checking every segment's SHA-256.
     #[command(alias = "v")]
     Verify {
         /// Input .oleanz file(s).
@@ -138,6 +143,9 @@ enum Cmd {
         /// Maximum expanded bytes allowed per archive.
         #[arg(long, default_value_t = DEFAULT_MAX_EXPANDED_BYTES)]
         max_size: u64,
+        /// Worker threads for intra-file parallel verification.
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
     },
 
     /// Print header metadata, segment SHA-256s, and per-stream compression breakdown.
@@ -159,7 +167,7 @@ enum Cmd {
         #[arg(long = "ref")]
         refs: Vec<PathBuf>,
         /// Transform mode.
-        #[arg(long, value_enum, default_value_t = CliMode::S11)]
+        #[arg(long, value_enum, default_value_t = CliMode::S12)]
         mode: CliMode,
         /// Shorthand for --mode s4.
         #[arg(long)]
@@ -192,18 +200,106 @@ fn default_threads(req: Option<usize>) -> usize {
     .max(1)
 }
 
-fn read_files(paths: &[PathBuf]) -> Result<Vec<Vec<u8>>> {
-    paths
-        .iter()
-        .map(|p| {
-            fs::read(p).map_err(|e| {
-                Error::Io(std::io::Error::new(
-                    e.kind(),
-                    format!("{}: {e}", p.display()),
-                ))
-            })
-        })
-        .collect()
+fn single_file_threads(req: Option<usize>) -> usize {
+    req.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+    })
+    .max(1)
+}
+
+/// Zero-copy read-only file buffer: uses `mmap(PROT_READ, MAP_PRIVATE)` + `MADV_SEQUENTIAL`
+/// on Unix for regular files >= 1 MiB to eliminate heap copies, falling back cleanly to
+/// `fs::read` for small files, non-regular files, or non-Unix platforms.
+enum InputBuf {
+    Owned(Vec<u8>),
+    #[cfg(unix)]
+    Mmap {
+        ptr: *mut libc::c_void,
+        len: usize,
+    },
+}
+
+// Read-only immutable byte backing is safe to share/send across worker threads.
+unsafe impl Send for InputBuf {}
+unsafe impl Sync for InputBuf {}
+
+impl InputBuf {
+    fn open(path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            const MMAP_MIN_BYTES: u64 = 1024 * 1024;
+            if let Ok(file) = File::open(path) {
+                if let Ok(meta) = file.metadata() {
+                    if meta.is_file() && meta.len() >= MMAP_MIN_BYTES {
+                        if let Ok(len) = usize::try_from(meta.len()) {
+                            use std::os::unix::io::AsRawFd;
+                            let ptr = unsafe {
+                                libc::mmap(
+                                    std::ptr::null_mut(),
+                                    len,
+                                    libc::PROT_READ,
+                                    libc::MAP_PRIVATE,
+                                    file.as_raw_fd(),
+                                    0,
+                                )
+                            };
+                            if ptr != libc::MAP_FAILED {
+                                unsafe {
+                                    let _ = libc::madvise(ptr, len, libc::MADV_SEQUENTIAL);
+                                }
+                                return Ok(InputBuf::Mmap { ptr, len });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let data = fs::read(path).map_err(|e| {
+            Error::Io(std::io::Error::new(
+                e.kind(),
+                format!("{}: {e}", path.display()),
+            ))
+        })?;
+        Ok(InputBuf::Owned(data))
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        self
+    }
+}
+
+impl Deref for InputBuf {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            InputBuf::Owned(v) => v.as_slice(),
+            #[cfg(unix)]
+            InputBuf::Mmap { ptr, len } => unsafe {
+                std::slice::from_raw_parts(*ptr as *const u8, *len)
+            },
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for InputBuf {
+    fn drop(&mut self) {
+        if let InputBuf::Mmap { ptr, len } = *self {
+            unsafe {
+                let _ = libc::munmap(ptr, len);
+            }
+        }
+    }
+}
+
+fn read_files(paths: &[PathBuf]) -> Result<Vec<InputBuf>> {
+    paths.iter().map(|p| InputBuf::open(p)).collect()
 }
 
 fn discover_input_group(inputs: &[PathBuf], single: bool) -> Result<Vec<PathBuf>> {
@@ -272,11 +368,64 @@ where
     res
 }
 
-fn write_atomic(path: &Path, data: &[u8], force: bool) -> Result<()> {
-    write_atomic_with(path, force, |bw| {
-        bw.write_all(data)?;
-        Ok(())
-    })
+fn decompress_archive_to_targets_atomic(
+    archive: &[u8],
+    refs: &[&[u8]],
+    opts: DecompressOptions,
+    targets: &[PathBuf],
+    force: bool,
+) -> Result<u64> {
+    if !force {
+        for t in targets {
+            if t.exists() {
+                return Err(Error::InvalidArgument(format!(
+                    "output already exists (pass --force to overwrite): {}",
+                    t.display()
+                )));
+            }
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let mut tmps: Vec<PathBuf> = Vec::with_capacity(targets.len());
+    let mut writers: Vec<BufWriter<File>> = Vec::with_capacity(targets.len());
+    let res = (|| -> Result<u64> {
+        for (idx, t) in targets.iter().enumerate() {
+            if let Some(parent) = t.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            let parent = t
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let fname = t
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("oleanz");
+            let tmp = parent.join(format!(".{fname}.tmp.{pid}.{nanos}.{idx}"));
+            let file = File::create(&tmp)?;
+            tmps.push(tmp);
+            writers.push(BufWriter::with_capacity(256 * 1024, file));
+        }
+        let segs = decompress_segments_to_writers(archive, refs, opts, writers)?;
+        let exp: u64 = segs.iter().map(|s| s.orig_len).sum();
+        // Rename companions (.private/.server) before primary .olean for atomic visibility.
+        for (tmp, target) in tmps.iter().zip(targets.iter()).rev() {
+            fs::rename(tmp, target)?;
+        }
+        Ok(exp)
+    })();
+    if res.is_err() {
+        for tmp in &tmps {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+    res
 }
 
 fn default_compress_output(first: &Path) -> PathBuf {
@@ -452,10 +601,11 @@ fn run(cli: Cli) -> Result<()> {
             quiet,
         } => {
             let backend: Backend = backend.into();
-            let opts = CompressOptions {
+            let base_opts = CompressOptions {
                 mode: if fast { TransformMode::S4 } else { mode.into() },
                 backend,
                 level: level.unwrap_or_else(|| backend.default_level()),
+                threads: 1,
             };
 
             if inputs.len() == 1 && inputs[0].is_dir() {
@@ -500,7 +650,7 @@ fn run(cli: Cli) -> Result<()> {
                                 let raw_sz: u64 = bufs.iter().map(|b| b.len() as u64).sum();
                                 let dst = out_root.join(format!("{}z", rel.to_string_lossy()));
                                 let (arch_len, _, _) = write_atomic_with(&dst, force, |bw| {
-                                    compress_segments_to_writer(&segs, &[], opts, bw)
+                                    compress_segments_to_writer(&segs, &[], base_opts, bw)
                                 })?;
                                 Ok((raw_sz, arch_len, group.len()))
                             })();
@@ -543,6 +693,10 @@ fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
 
+            let opts = CompressOptions {
+                threads: single_file_threads(threads),
+                ..base_opts
+            };
             let group = discover_input_group(&inputs, single)?;
             let out_path = output.unwrap_or_else(|| default_compress_output(&group[0]));
             let t0 = Instant::now();
@@ -589,9 +743,10 @@ fn run(cli: Cli) -> Result<()> {
             threads,
             quiet,
         } => {
-            let opts = DecompressOptions {
+            let base_opts = DecompressOptions {
                 max_expanded_bytes: max_size,
                 verify_checksum: !no_verify,
+                threads: 1,
             };
             if input.is_dir() {
                 if !refs.is_empty() {
@@ -622,21 +777,23 @@ fn run(cli: Cli) -> Result<()> {
                             }
                             let (rel, path) = &archives[i];
                             let res = (|| -> Result<(u64, u64, usize)> {
-                                let raw = fs::read(path)?;
-                                let segs = decompress_segments(&raw, &[], opts)?;
-                                let kinds: Vec<SegmentKind> = segs.iter().map(|s| s.kind).collect();
+                                let raw = InputBuf::open(path)?;
+                                let hdr = inspect_header(&raw, base_opts.max_expanded_bytes)?;
+                                let kinds: Vec<SegmentKind> =
+                                    hdr.segments.iter().map(|s| s.kind).collect();
                                 let out_dir = out_root
                                     .join(rel.parent().unwrap_or_else(|| Path::new("")));
                                 fs::create_dir_all(&out_dir)?;
                                 let targets =
                                     resolve_decompress_targets(path, Some(&out_dir), &kinds)?;
-                                let mut exp = 0u64;
-                                // Write companions before primary .olean for atomic visibility.
-                                for (t, seg) in targets.iter().zip(segs.iter()).rev() {
-                                    write_atomic(t, &seg.data, force)?;
-                                    exp += seg.data.len() as u64;
-                                }
-                                Ok((raw.len() as u64, exp, segs.len()))
+                                let exp = decompress_archive_to_targets_atomic(
+                                    &raw,
+                                    &[],
+                                    base_opts,
+                                    &targets,
+                                    force,
+                                )?;
+                                Ok((raw.len() as u64, exp, kinds.len()))
                             })();
                             match res {
                                 Ok((c, r, nf)) => {
@@ -672,28 +829,19 @@ fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
 
+            let opts = DecompressOptions {
+                threads: single_file_threads(threads),
+                ..base_opts
+            };
             let t0 = Instant::now();
-            let raw = fs::read(&input)?;
+            let raw = InputBuf::open(&input)?;
             let ref_bufs = read_files(&refs)?;
             let ref_slices: Vec<&[u8]> = ref_bufs.iter().map(|b| b.as_slice()).collect();
-            let segs = decompress_segments(&raw, &ref_slices, opts)?;
-            let kinds: Vec<SegmentKind> = segs.iter().map(|s| s.kind).collect();
+            let hdr = inspect_header(&raw, opts.max_expanded_bytes)?;
+            let kinds: Vec<SegmentKind> = hdr.segments.iter().map(|s| s.kind).collect();
             let targets = resolve_decompress_targets(&input, output.as_deref(), &kinds)?;
-            if !force {
-                for t in &targets {
-                    if t.exists() {
-                        return Err(Error::InvalidArgument(format!(
-                            "output already exists (pass --force to overwrite): {}",
-                            t.display()
-                        )));
-                    }
-                }
-            }
-            let mut exp = 0u64;
-            for (t, seg) in targets.iter().zip(segs.iter()).rev() {
-                write_atomic(t, &seg.data, force)?;
-                exp += seg.data.len() as u64;
-            }
+            let exp =
+                decompress_archive_to_targets_atomic(&raw, &ref_slices, opts, &targets, force)?;
             if !quiet {
                 println!(
                     "{} -> {} ({} file{}): {} -> {} in {:.1} ms{}",
@@ -713,17 +861,27 @@ fn run(cli: Cli) -> Result<()> {
             inputs,
             refs,
             max_size,
+            threads,
         } => {
             if inputs.len() > 1 && !refs.is_empty() {
                 return Err(Error::InvalidArgument(
                     "--ref is only supported when verifying a single archive".into(),
                 ));
             }
+            let st = single_file_threads(threads);
             let ref_bufs = read_files(&refs)?;
             let ref_slices: Vec<&[u8]> = ref_bufs.iter().map(|b| b.as_slice()).collect();
             for p in &inputs {
-                let raw = fs::read(p)?;
-                let info = verify(&raw, &ref_slices, max_size)?;
+                let raw = InputBuf::open(p)?;
+                let info = verify_with_opts(
+                    &raw,
+                    &ref_slices,
+                    DecompressOptions {
+                        max_expanded_bytes: max_size,
+                        verify_checksum: true,
+                        threads: st,
+                    },
+                )?;
                 println!(
                     "OK {} [{} {}] {} seg(s), {} -> {}",
                     p.display(),
@@ -737,7 +895,7 @@ fn run(cli: Cli) -> Result<()> {
         }
 
         Cmd::Info { input } => {
-            let raw = fs::read(&input)?;
+            let raw = InputBuf::open(&input)?;
             let info = inspect(&raw)?;
             let ratio = info.total_orig_bytes as f64 / info.archive_bytes as f64;
             println!("file:       {}", input.display());
@@ -746,7 +904,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("backend:    {}", info.backend.name());
             println!("exceptions: {}", info.has_exceptions);
             if info.mpz_adaptive {
-                println!("mpz_codec:  adaptive (chunked bitplane/zero-skip/raw)");
+                println!("mpz_codec:  adaptive (chunked bitplane/gray/sel-gray/zero-skip/raw)");
             }
             println!(
                 "size:       {} ({} B) -> {} ({} B), ratio {ratio:.2}x",
@@ -779,7 +937,7 @@ fn run(cli: Cli) -> Result<()> {
                     let pct = 100.0 * st.comp_len as f64 / info.archive_bytes as f64;
                     let name = STREAM_NAMES.get(st.index).copied().unwrap_or("?");
                     println!(
-                        "  {:2} {:14} orig={:>10}  comp={:>9} ({:5.1}%){}",
+                        "  {:2} {:16} orig={:>10}  comp={:>9} ({:5.1}%){}",
                         st.index,
                         name,
                         st.orig_len,
@@ -804,12 +962,18 @@ fn run(cli: Cli) -> Result<()> {
             threads,
         } => {
             let backend: Backend = backend.into();
-            let opts = CompressOptions {
+            let base_opts = CompressOptions {
                 mode: if fast { TransformMode::S4 } else { mode.into() },
                 backend,
                 level: level.unwrap_or_else(|| backend.default_level()),
+                threads: 1,
             };
             if input.is_file() {
+                let st = single_file_threads(threads);
+                let opts = CompressOptions {
+                    threads: st,
+                    ..base_opts
+                };
                 let group = discover_input_group(&[input], single)?;
                 let bufs = read_files(&group)?;
                 let ref_bufs = read_files(&refs)?;
@@ -832,22 +996,24 @@ fn run(cli: Cli) -> Result<()> {
                     &ref_slices,
                     DecompressOptions {
                         verify_checksum: !no_verify,
+                        threads: st,
                         ..DecompressOptions::default()
                     },
                 )?;
                 let td_s = td.elapsed().as_secs_f64();
                 for (orig, d) in bufs.iter().zip(dec.iter()) {
-                    if orig != &d.data {
+                    if orig.as_slice() != d.data.as_slice() {
                         return Err(Error::CorruptData("round-trip byte mismatch"));
                     }
                 }
                 let info = inspect(&arch)?;
                 let mb = raw_sz as f64 / 1_048_576.0;
                 println!(
-                    "{} ({} segs, {} ref): {} -> {} ({:.2}x) [{} {}:{}]  c={:.1} MB/s  d={:.1} MB/s  bit-exact=OK",
+                    "{} ({} segs, {} ref, {}t): {} -> {} ({:.2}x) [{} {}:{}]  c={:.1} MB/s  d={:.1} MB/s  bit-exact=OK",
                     group[0].display(),
                     group.len(),
                     refs.len(),
+                    st,
                     fmt_mib(raw_sz),
                     fmt_mib(arch.len() as u64),
                     raw_sz as f64 / arch.len() as f64,
@@ -881,6 +1047,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 return Ok(());
             }
+            let opts = base_opts;
 
             if !refs.is_empty() {
                 return Err(Error::InvalidArgument(
@@ -954,7 +1121,7 @@ fn run(cli: Cli) -> Result<()> {
                                 )?;
                                 let d_ns = td.elapsed().as_nanos();
                                 for (orig, d) in bufs.iter().zip(dec.iter()) {
-                                    if orig != &d.data {
+                                    if orig.as_slice() != d.data.as_slice() {
                                         return Err(Error::CorruptData(
                                             "round-trip byte mismatch",
                                         ));

@@ -1,12 +1,14 @@
-//! `OLNZ\x01` versioned archive framing with integrity verification and
-//! automatic raw fallback.
+//! `OLNZ\x01` versioned archive framing with integrity verification,
+//! intra-file parallelism, streaming decode/verify, and automatic raw fallback.
 
 use crate::backend::{Backend, CodecDecoder, CodecEncoder};
 use crate::error::{Error, Result};
 use crate::io_bits::{put_uleb, Cursor};
-use crate::transform::{self, TransformMode, NUM_STREAMS, STREAM_MPZ};
+use crate::transform::{self, SegmentSink, TransformMode, MAX_STREAMS, STREAM_MPZ};
 use sha2::{Digest, Sha256};
-use std::io::Write;
+use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 pub const MAGIC: &[u8; 4] = b"OLNZ";
 pub const VERSION: u8 = 1;
@@ -75,6 +77,7 @@ pub enum ArchiveMode {
     RawFallback,
     S11,
     S4,
+    S12,
 }
 
 impl ArchiveMode {
@@ -83,6 +86,7 @@ impl ArchiveMode {
             ArchiveMode::RawFallback => 0,
             ArchiveMode::S11 => 1,
             ArchiveMode::S4 => 2,
+            ArchiveMode::S12 => 3,
         }
     }
 
@@ -91,7 +95,17 @@ impl ArchiveMode {
             0 => Ok(ArchiveMode::RawFallback),
             1 => Ok(ArchiveMode::S11),
             2 => Ok(ArchiveMode::S4),
+            3 => Ok(ArchiveMode::S12),
             _ => Err(Error::UnsupportedMode(v)),
+        }
+    }
+
+    fn to_transform_mode(self) -> Option<TransformMode> {
+        match self {
+            ArchiveMode::RawFallback => None,
+            ArchiveMode::S11 => Some(TransformMode::S11),
+            ArchiveMode::S4 => Some(TransformMode::S4),
+            ArchiveMode::S12 => Some(TransformMode::S12),
         }
     }
 
@@ -100,6 +114,7 @@ impl ArchiveMode {
             ArchiveMode::RawFallback => "raw-fallback",
             ArchiveMode::S11 => "s11",
             ArchiveMode::S4 => "s4",
+            ArchiveMode::S12 => "s12",
         }
     }
 }
@@ -153,19 +168,35 @@ pub struct ArchiveInfo {
     pub streams: Vec<StreamStat>,
 }
 
+/// Lightweight parsed archive header (no stream decompression).
+#[derive(Clone, Debug)]
+pub struct ArchiveHeaderInfo {
+    pub version: u8,
+    pub mode: ArchiveMode,
+    pub backend: Backend,
+    pub has_exceptions: bool,
+    pub mpz_adaptive: bool,
+    pub refs: Vec<RefInfo>,
+    pub segments: Vec<SegmentInfo>,
+    pub total_orig_bytes: u64,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct CompressOptions {
     pub mode: TransformMode,
     pub backend: Backend,
     pub level: i32,
+    /// Intra-file worker threads (`0` or `1` = single-threaded).
+    pub threads: usize,
 }
 
 impl Default for CompressOptions {
     fn default() -> Self {
         Self {
-            mode: TransformMode::S11,
+            mode: TransformMode::S12,
             backend: Backend::Zstd,
             level: Backend::Zstd.default_level(),
+            threads: 1,
         }
     }
 }
@@ -174,6 +205,8 @@ impl Default for CompressOptions {
 pub struct DecompressOptions {
     pub max_expanded_bytes: u64,
     pub verify_checksum: bool,
+    /// Intra-file worker threads (`0` or `1` = single-threaded).
+    pub threads: usize,
 }
 
 impl Default for DecompressOptions {
@@ -181,6 +214,7 @@ impl Default for DecompressOptions {
         Self {
             max_expanded_bytes: DEFAULT_MAX_EXPANDED_BYTES,
             verify_checksum: true,
+            threads: 1,
         }
     }
 }
@@ -189,6 +223,26 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(data);
     h.finalize().into()
+}
+
+/// Asymmetric zstd level boost for `S12` compact AST streams:
+/// when default level (`4..=8`) is selected on `S12` + `Zstd`, compact non-MPZ
+/// columnar streams (`<= 32 MiB`) compress at level `9` (negligible encode time,
+/// zero decode penalty, ~6.6% smaller on large AST `.olean`s), while giant MPZ
+/// chunks stay at `opts.level` (`4`). Explicit fast (`1..=3`) or ultra (`>= 9`)
+/// levels are respected verbatim.
+#[inline]
+fn stream_compress_level(opts: CompressOptions, stream_idx: usize, stream_len: usize) -> i32 {
+    if opts.mode == TransformMode::S12
+        && opts.backend == Backend::Zstd
+        && stream_idx != STREAM_MPZ
+        && (4..=8).contains(&opts.level)
+        && stream_len <= 32 * 1024 * 1024
+    {
+        9
+    } else {
+        opts.level
+    }
 }
 
 fn write_header(
@@ -366,27 +420,7 @@ fn prepare_raw_archive<'a>(
     })
 }
 
-fn prepare_archive<'a>(
-    segs: &[SegmentInput<'a>],
-    refs: &[&[u8]],
-    opts: CompressOptions,
-) -> Result<PreparedArchive<'a>> {
-    if segs.is_empty() {
-        return Err(Error::InvalidArgument("at least one segment is required".into()));
-    }
-    if segs.len() > MAX_SEGMENTS {
-        return Err(Error::InvalidArgument(format!(
-            "too many segments ({}, max {MAX_SEGMENTS})",
-            segs.len()
-        )));
-    }
-    if refs.len() > MAX_REFS {
-        return Err(Error::InvalidArgument(format!(
-            "too many reference segments ({}, max {MAX_REFS})",
-            refs.len()
-        )));
-    }
-
+fn compute_hashes(segs: &[SegmentInput<'_>], refs: &[&[u8]]) -> (Vec<RefInfo>, Vec<SegmentInfo>) {
     let ref_infos: Vec<RefInfo> = refs
         .iter()
         .map(|&r| RefInfo {
@@ -402,39 +436,186 @@ fn prepare_archive<'a>(
             sha256: sha256_bytes(s.data),
         })
         .collect();
-    let total_raw: usize = segs.iter().map(|s| s.data.len()).sum();
+    (ref_infos, seg_infos)
+}
 
-    let mut encoder = CodecEncoder::new(opts.backend, opts.level)?;
+fn prepare_archive<'a>(
+    segs: &[SegmentInput<'a>],
+    refs: &[&[u8]],
+    opts: CompressOptions,
+) -> Result<PreparedArchive<'a>> {
+    if segs.is_empty() {
+        return Err(Error::InvalidArgument(
+            "at least one segment is required".into(),
+        ));
+    }
+    if segs.len() > MAX_SEGMENTS {
+        return Err(Error::InvalidArgument(format!(
+            "too many segments ({}, max {MAX_SEGMENTS})",
+            segs.len()
+        )));
+    }
+    if refs.len() > MAX_REFS {
+        return Err(Error::InvalidArgument(format!(
+            "too many reference segments ({}, max {MAX_REFS})",
+            refs.len()
+        )));
+    }
+
+    let threads = opts.threads.max(1);
+    let total_raw: usize = segs.iter().map(|s| s.data.len()).sum();
     let raw_slices: Vec<&[u8]> = segs.iter().map(|s| s.data).collect();
 
-    let transformed = transform::encode(&raw_slices, refs, opts.mode, opts.backend, opts.level)?;
+    // Overlap SHA-256 computation with `transform::encode` on large inputs (>= 1 MiB).
+    let ((ref_infos, seg_infos), transformed) = if threads > 1 && total_raw >= 1024 * 1024 {
+        let mut hash_out = None;
+        let mut tr_out = None;
+        std::thread::scope(|sc| {
+            let h_handle = sc.spawn(|| compute_hashes(segs, refs));
+            tr_out = Some(transform::encode(
+                &raw_slices,
+                refs,
+                opts.mode,
+                opts.backend,
+                opts.level,
+                threads,
+            ));
+            hash_out = Some(h_handle.join().unwrap());
+        });
+        (hash_out.unwrap(), tr_out.unwrap()?)
+    } else {
+        let hashes = compute_hashes(segs, refs);
+        let tr = transform::encode(
+            &raw_slices,
+            refs,
+            opts.mode,
+            opts.backend,
+            opts.level,
+            threads,
+        )?;
+        (hashes, tr)
+    };
+
     let Some(enc) = transformed else {
+        let mut encoder = CodecEncoder::new(opts.backend, opts.level)?;
         return prepare_raw_archive(segs, &seg_infos, &[], opts.backend, &mut encoder);
     };
 
     let has_exceptions = enc.has_exceptions;
     let mpz_adaptive = enc.mpz_adaptive;
+    let n_streams = enc.streams.len();
     let mut raw_mask = 0u32;
-    let mut orig_lens = [0usize; NUM_STREAMS];
-    let mut comp_chunks: Vec<Vec<u8>> = Vec::with_capacity(NUM_STREAMS);
-    for (i, s) in enc.streams.into_iter().enumerate() {
+    let mut orig_lens = [0usize; MAX_STREAMS];
+    let mut comp_chunks: Vec<Vec<u8>> = enc.streams;
+    let mut compress_jobs: Vec<usize> = Vec::with_capacity(n_streams);
+    let mut total_comp_in = 0usize;
+
+    for (i, s) in comp_chunks.iter().enumerate() {
         orig_lens[i] = s.len();
         if s.is_empty() {
-            comp_chunks.push(Vec::new());
             continue;
         }
         if (i == STREAM_MPZ && mpz_adaptive) || opts.backend == Backend::None || s.len() <= 16 {
             raw_mask |= 1u32 << i;
-            comp_chunks.push(s);
         } else {
-            let c = encoder.compress(&s)?;
-            if c.len() < s.len() {
-                drop(s);
-                comp_chunks.push(c);
+            compress_jobs.push(i);
+            total_comp_in += s.len();
+        }
+    }
+
+    if threads > 1 && compress_jobs.len() >= 2 && total_comp_in >= 256 * 1024 {
+        // Longest-processing-time-first across columnar streams (e.g. ptr_app_arg + ptr_app_fn).
+        compress_jobs.sort_unstable_by(|&a, &b| orig_lens[b].cmp(&orig_lens[a]));
+        let nw = threads.min(compress_jobs.len()).min(8);
+        let next = AtomicUsize::new(0);
+        let first_err: Mutex<Option<Error>> = Mutex::new(None);
+        let results: Vec<Mutex<Option<Vec<u8>>>> =
+            (0..n_streams).map(|_| Mutex::new(None)).collect();
+
+        std::thread::scope(|sc| {
+            let src_ref = &comp_chunks;
+            let jobs_ref = &compress_jobs;
+            let results_ref = &results;
+            let first_err_ref = &first_err;
+            let next_ref = &next;
+            for _ in 0..nw {
+                sc.spawn(move || {
+                    let mut enc_base: Option<CodecEncoder> = None;
+                    let mut enc_boost: Option<CodecEncoder> = None;
+                    loop {
+                        if first_err_ref.lock().unwrap().is_some() {
+                            break;
+                        }
+                        let ji = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if ji >= jobs_ref.len() {
+                            break;
+                        }
+                        let si = jobs_ref[ji];
+                        let s = &src_ref[si];
+                        let lvl = stream_compress_level(opts, si, s.len());
+                        let enc_slot = if lvl == opts.level {
+                            &mut enc_base
+                        } else {
+                            &mut enc_boost
+                        };
+                        if enc_slot.is_none() {
+                            match CodecEncoder::new(opts.backend, lvl) {
+                                Ok(e) => *enc_slot = Some(e),
+                                Err(e) => {
+                                    let mut fe = first_err_ref.lock().unwrap();
+                                    if fe.is_none() {
+                                        *fe = Some(e);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        match enc_slot.as_mut().unwrap().compress(s) {
+                            Ok(c) => {
+                                if c.len() < s.len() {
+                                    *results_ref[si].lock().unwrap() = Some(c);
+                                }
+                            }
+                            Err(e) => {
+                                let mut fe = first_err_ref.lock().unwrap();
+                                if fe.is_none() {
+                                    *fe = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
+        }
+        for &si in &compress_jobs {
+            if let Some(c) = results[si].lock().unwrap().take() {
+                comp_chunks[si] = c;
             } else {
-                drop(c);
-                raw_mask |= 1u32 << i;
-                comp_chunks.push(s);
+                raw_mask |= 1u32 << si;
+            }
+        }
+    } else if !compress_jobs.is_empty() {
+        let mut enc_base: Option<CodecEncoder> = None;
+        let mut enc_boost: Option<CodecEncoder> = None;
+        for &si in &compress_jobs {
+            let lvl = stream_compress_level(opts, si, comp_chunks[si].len());
+            let enc_slot = if lvl == opts.level {
+                &mut enc_base
+            } else {
+                &mut enc_boost
+            };
+            if enc_slot.is_none() {
+                *enc_slot = Some(CodecEncoder::new(opts.backend, lvl)?);
+            }
+            let c = enc_slot.as_mut().unwrap().compress(&comp_chunks[si])?;
+            if c.len() < comp_chunks[si].len() {
+                comp_chunks[si] = c;
+            } else {
+                raw_mask |= 1u32 << si;
             }
         }
     }
@@ -449,12 +630,13 @@ fn prepare_archive<'a>(
     let amode = match opts.mode {
         TransformMode::S11 => ArchiveMode::S11,
         TransformMode::S4 => ArchiveMode::S4,
+        TransformMode::S12 => ArchiveMode::S12,
     };
-    let mut prefix = Vec::with_capacity(256 + ref_infos.len() * 42 + seg_infos.len() * 42);
+    let mut prefix = Vec::with_capacity(288 + ref_infos.len() * 42 + seg_infos.len() * 42);
     write_header(&mut prefix, amode, opts.backend, flags, &ref_infos, &seg_infos);
-    prefix.push(NUM_STREAMS as u8);
+    prefix.push(n_streams as u8);
     prefix.extend_from_slice(&raw_mask.to_le_bytes());
-    for &ol in &orig_lens {
+    for &ol in &orig_lens[..n_streams] {
         put_uleb(&mut prefix, ol as u64);
     }
     for c in &comp_chunks {
@@ -470,8 +652,11 @@ fn prepare_archive<'a>(
     let out_len = prepared.total_len();
     let check_fallback = total_raw <= 16 * 1024
         || out_len >= total_raw
-        || (!mpz_adaptive && total_raw <= 4 * 1024 * 1024 && out_len.saturating_mul(2) >= total_raw);
+        || (!mpz_adaptive
+            && total_raw <= 4 * 1024 * 1024
+            && out_len.saturating_mul(2) >= total_raw);
     if check_fallback {
+        let mut encoder = CodecEncoder::new(opts.backend, opts.level)?;
         let raw_arch = prepare_raw_archive(segs, &seg_infos, &[], opts.backend, &mut encoder)?;
         if raw_arch.total_len() <= out_len {
             return Ok(raw_arch);
@@ -513,7 +698,11 @@ struct ParsedHeader {
     total_orig_bytes: u64,
 }
 
-fn parse_header(archive: &[u8], c: &mut Cursor<'_>, max_expanded: Option<u64>) -> Result<ParsedHeader> {
+fn parse_header(
+    archive: &[u8],
+    c: &mut Cursor<'_>,
+    max_expanded: Option<u64>,
+) -> Result<ParsedHeader> {
     if c.remaining() < 8 {
         return Err(Error::UnexpectedEof("archive header"));
     }
@@ -585,6 +774,22 @@ fn parse_header(archive: &[u8], c: &mut Cursor<'_>, max_expanded: Option<u64>) -
     })
 }
 
+/// Parse only the verified archive header (O(1), no payload scan or decompression).
+pub fn inspect_header(archive: &[u8], max_expanded_bytes: u64) -> Result<ArchiveHeaderInfo> {
+    let mut c = Cursor::new(archive);
+    let hdr = parse_header(archive, &mut c, Some(max_expanded_bytes))?;
+    Ok(ArchiveHeaderInfo {
+        version: hdr.version,
+        mode: hdr.mode,
+        backend: hdr.backend,
+        has_exceptions: hdr.flags & FLAG_HAS_EXCEPTIONS != 0,
+        mpz_adaptive: hdr.flags & FLAG_MPZ_ADAPTIVE != 0,
+        refs: hdr.refs,
+        segments: hdr.segments,
+        total_orig_bytes: hdr.total_orig_bytes,
+    })
+}
+
 pub fn inspect(archive: &[u8]) -> Result<ArchiveInfo> {
     let mut c = Cursor::new(archive);
     let hdr = parse_header(archive, &mut c, None)?;
@@ -595,8 +800,8 @@ pub fn inspect(archive: &[u8]) -> Result<ArchiveInfo> {
                 return Err(Error::UnsupportedFlags(hdr.flags));
             }
             let comp_len = c.read_uleb()?;
-            let comp_usize =
-                usize::try_from(comp_len).map_err(|_| Error::CorruptData("comp_len overflow"))?;
+            let comp_usize = usize::try_from(comp_len)
+                .map_err(|_| Error::CorruptData("comp_len overflow"))?;
             c.read_exact(comp_usize, "raw payload")?;
             c.finish()?;
             streams.push(StreamStat {
@@ -606,30 +811,33 @@ pub fn inspect(archive: &[u8]) -> Result<ArchiveInfo> {
                 stored_raw: hdr.backend == Backend::None,
             });
         }
-        ArchiveMode::S11 | ArchiveMode::S4 => {
+        ArchiveMode::S11 | ArchiveMode::S4 | ArchiveMode::S12 => {
+            let expected_ns = hdr.mode.to_transform_mode().unwrap().num_streams();
             if hdr.flags & FLAG_PER_STREAM == 0 {
                 return Err(Error::CorruptData("missing FLAG_PER_STREAM"));
             }
             let ns = c.read_u8("n_streams")? as usize;
-            if ns != NUM_STREAMS {
+            if ns != expected_ns {
                 return Err(Error::CorruptData("unexpected stream count"));
             }
             let raw_mask = c.read_u32_le("raw_stream_mask")?;
-    if raw_mask >> NUM_STREAMS != 0 {
-        return Err(Error::CorruptData("reserved raw_stream_mask bits set"));
-    }
-            let mut ol = [0u64; NUM_STREAMS];
-            let mut cl = [0u64; NUM_STREAMS];
-            for item in &mut ol {
+            if ns < 32 && (raw_mask >> ns) != 0 {
+                return Err(Error::CorruptData("reserved raw_stream_mask bits set"));
+            }
+            let mut ol = [0u64; MAX_STREAMS];
+            let mut cl = [0u64; MAX_STREAMS];
+            for item in &mut ol[..ns] {
                 *item = c.read_uleb()?;
             }
-            for item in &mut cl {
+            for item in &mut cl[..ns] {
                 *item = c.read_uleb()?;
             }
-            for i in 0..NUM_STREAMS {
+            for i in 0..ns {
                 let is_raw = (raw_mask >> i) & 1 != 0;
                 if ol[i] == 0 && (is_raw || cl[i] != 0) {
-                    return Err(Error::CorruptData("empty stream must have raw=0 and comp_len=0"));
+                    return Err(Error::CorruptData(
+                        "empty stream must have raw=0 and comp_len=0",
+                    ));
                 }
                 if is_raw && cl[i] != ol[i] {
                     return Err(Error::CorruptData("raw stream length mismatch"));
@@ -662,14 +870,99 @@ pub fn inspect(archive: &[u8]) -> Result<ArchiveInfo> {
     })
 }
 
-pub fn decompress_segments(
+/// Streaming sink wrapping any `Write` + optional incremental `Sha256` hasher.
+struct WriterHashSink<W: Write> {
+    writer: W,
+    hasher: Option<Sha256>,
+    written: usize,
+}
+
+impl<W: Write> WriterHashSink<W> {
+    fn new(writer: W, verify_checksum: bool) -> Self {
+        Self {
+            writer,
+            hasher: if verify_checksum {
+                Some(Sha256::new())
+            } else {
+                None
+            },
+            written: 0,
+        }
+    }
+
+    fn finish(mut self) -> Result<Option<[u8; 32]>> {
+        self.writer.flush()?;
+        Ok(self.hasher.map(|h| h.finalize().into()))
+    }
+}
+
+impl<W: Write> SegmentSink for WriterHashSink<W> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.written
+    }
+
+    #[inline(always)]
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        if let Some(ref mut h) = self.hasher {
+            h.update(bytes);
+        }
+        self.writer.write_all(bytes)?;
+        self.written += bytes.len();
+        Ok(())
+    }
+
+    fn write_zeros(&mut self, mut n: usize) -> Result<()> {
+        static ZEROS: [u8; 65536] = [0u8; 65536];
+        while n > 0 {
+            let k = n.min(ZEROS.len());
+            self.write_bytes(&ZEROS[..k])?;
+            n -= k;
+        }
+        Ok(())
+    }
+}
+
+fn stream_reader_to_sinks<R: Read, S: SegmentSink>(
+    mut reader: R,
+    segs: &[SegmentInfo],
+    sinks: &mut [S],
+    backend_name: &str,
+) -> Result<()> {
+    let mut buf = vec![0u8; 256 * 1024];
+    for (si, sink) in segs.iter().zip(sinks.iter_mut()) {
+        let mut rem = usize::try_from(si.orig_len)
+            .map_err(|_| Error::CorruptData("segment size overflow"))?;
+        while rem > 0 {
+            let want = rem.min(buf.len());
+            let n = reader
+                .read(&mut buf[..want])
+                .map_err(|e| Error::Codec(format!("{backend_name} decompress: {e}")))?;
+            if n == 0 {
+                return Err(Error::CorruptData("decoded stream shorter than expected"));
+            }
+            sink.write_bytes(&buf[..n])?;
+            rem -= n;
+        }
+    }
+    let mut extra = [0u8; 1];
+    let n = reader
+        .read(&mut extra)
+        .map_err(|e| Error::Codec(format!("{backend_name} decompress: {e}")))?;
+    if n != 0 {
+        return Err(Error::CorruptData("decoded stream longer than expected"));
+    }
+    Ok(())
+}
+
+fn decompress_into_sinks<S: SegmentSink>(
     archive: &[u8],
     refs: &[&[u8]],
     opts: DecompressOptions,
-) -> Result<Vec<DecodedSegment>> {
-    let mut c = Cursor::new(archive);
-    let hdr = parse_header(archive, &mut c, Some(opts.max_expanded_bytes))?;
-
+    hdr: &ParsedHeader,
+    c: &mut Cursor<'_>,
+    sinks: &mut [S],
+) -> Result<()> {
     if hdr.mode == ArchiveMode::RawFallback {
         if !hdr.refs.is_empty() {
             return Err(Error::CorruptData("raw-fallback cannot declare refs"));
@@ -680,53 +973,38 @@ pub fn decompress_segments(
         let comp_len = c.read_uleb_usize("raw comp_len")?;
         let comp_bytes = c.read_exact(comp_len, "raw payload")?;
         c.finish()?;
-        let total_usize = usize::try_from(hdr.total_orig_bytes)
-            .map_err(|_| Error::CorruptData("total size overflow"))?;
-        let mut dec = CodecDecoder::new(hdr.backend)?;
-        let concat = dec.decompress_exact(comp_bytes, total_usize)?;
-        let mut out = Vec::with_capacity(hdr.segments.len());
-        if hdr.segments.len() == 1 {
-            let si = &hdr.segments[0];
-            if opts.verify_checksum {
-                let actual = sha256_bytes(&concat);
-                if actual != si.sha256 {
-                    return Err(Error::ChecksumMismatch {
-                        segment: 0,
-                        expected: si.sha256,
-                        actual,
-                    });
+        match hdr.backend {
+            Backend::None => {
+                if comp_bytes.len() as u64 != hdr.total_orig_bytes {
+                    return Err(Error::CorruptData("raw stream length mismatch"));
+                }
+                let mut pos = 0usize;
+                for (si, sink) in hdr.segments.iter().zip(sinks.iter_mut()) {
+                    let slen = usize::try_from(si.orig_len)
+                        .map_err(|_| Error::CorruptData("segment size overflow"))?;
+                    sink.write_bytes(&comp_bytes[pos..pos + slen])?;
+                    pos += slen;
                 }
             }
-            out.push(DecodedSegment {
-                kind: si.kind,
-                data: concat,
-                sha256: si.sha256,
-            });
-            return Ok(out);
-        }
-        let mut pos = 0usize;
-        for (i, si) in hdr.segments.iter().enumerate() {
-            let slen = usize::try_from(si.orig_len)
-                .map_err(|_| Error::CorruptData("segment size overflow"))?;
-            let data = concat[pos..pos + slen].to_vec();
-            pos += slen;
-            if opts.verify_checksum {
-                let actual = sha256_bytes(&data);
-                if actual != si.sha256 {
-                    return Err(Error::ChecksumMismatch {
-                        segment: i,
-                        expected: si.sha256,
-                        actual,
-                    });
+            Backend::Zstd => {
+                let dec = zstd::stream::read::Decoder::new(comp_bytes)
+                    .map_err(|e| Error::Codec(format!("zstd stream init: {e}")))?;
+                stream_reader_to_sinks(dec, &hdr.segments, sinks, "zstd")?;
+            }
+            Backend::Xz => {
+                #[cfg(feature = "xz")]
+                {
+                    let dec = xz2::read::XzDecoder::new(comp_bytes);
+                    stream_reader_to_sinks(dec, &hdr.segments, sinks, "xz")?;
+                }
+                #[cfg(not(feature = "xz"))]
+                {
+                    let _ = (comp_bytes, sinks);
+                    return Err(Error::BackendNotEnabled("xz"));
                 }
             }
-            out.push(DecodedSegment {
-                kind: si.kind,
-                data,
-                sha256: si.sha256,
-            });
         }
-        return Ok(out);
+        return Ok(());
     }
 
     // Validate supplied read-only reference segments strictly before decoding.
@@ -754,20 +1032,21 @@ pub fn decompress_segments(
         ref_total = ref_total.saturating_add(expected.orig_len);
     }
 
+    let tmode = hdr.mode.to_transform_mode().unwrap();
+    let expected_ns = tmode.num_streams();
     if hdr.flags & FLAG_PER_STREAM == 0 {
         return Err(Error::CorruptData("missing FLAG_PER_STREAM"));
     }
     let ns = c.read_u8("n_streams")? as usize;
-    if ns != NUM_STREAMS {
+    if ns != expected_ns {
         return Err(Error::CorruptData("unexpected stream count"));
     }
     let raw_mask = c.read_u32_le("raw_stream_mask")?;
-    if raw_mask >> NUM_STREAMS != 0 {
+    if ns < 32 && (raw_mask >> ns) != 0 {
         return Err(Error::CorruptData("reserved raw_stream_mask bits set"));
     }
-    let mut ol = [0u64; NUM_STREAMS];
-    let mut cl = [0u64; NUM_STREAMS];
-    // Cap total uncompressed auxiliary streams relative to declared segment + ref sizes.
+    let mut ol = [0u64; MAX_STREAMS];
+    let mut cl = [0u64; MAX_STREAMS];
     let stream_budget = opts.max_expanded_bytes.min(
         hdr.total_orig_bytes
             .saturating_mul(4)
@@ -775,7 +1054,7 @@ pub fn decompress_segments(
             .saturating_add(16 * 1024 * 1024),
     );
     let mut sum_ol = 0u64;
-    for item in &mut ol {
+    for item in &mut ol[..ns] {
         *item = c.read_uleb()?;
         sum_ol = sum_ol
             .checked_add(*item)
@@ -787,61 +1066,131 @@ pub fn decompress_segments(
             });
         }
     }
-    for item in &mut cl {
+    for item in &mut cl[..ns] {
         *item = c.read_uleb()?;
     }
-    let mut slices: [&[u8]; NUM_STREAMS] = [&[]; NUM_STREAMS];
-    for i in 0..NUM_STREAMS {
-        let len_u =
-            usize::try_from(cl[i]).map_err(|_| Error::CorruptData("stream comp_len overflow"))?;
+    let mut slices: [&[u8]; MAX_STREAMS] = [&[]; MAX_STREAMS];
+    for i in 0..ns {
+        let len_u = usize::try_from(cl[i])
+            .map_err(|_| Error::CorruptData("stream comp_len overflow"))?;
         slices[i] = c.read_exact(len_u, "stream payload")?;
     }
     c.finish()?;
 
     let mpz_adaptive = hdr.flags & FLAG_MPZ_ADAPTIVE != 0;
     if mpz_adaptive && ol[STREAM_MPZ] > 0 && ((raw_mask >> STREAM_MPZ) & 1 == 0) {
-        return Err(Error::CorruptData("adaptive mpz stream must be marked raw in outer mask"));
+        return Err(Error::CorruptData(
+            "adaptive mpz stream must be marked raw in outer mask",
+        ));
     }
 
-    let mut dec = CodecDecoder::new(hdr.backend)?;
-    let mut owned_streams: [Vec<u8>; NUM_STREAMS] = std::array::from_fn(|_| Vec::new());
-    let mut is_raw_arr = [false; NUM_STREAMS];
-    for i in 0..NUM_STREAMS {
+    let mut owned_streams: Vec<Vec<u8>> = (0..ns).map(|_| Vec::new()).collect();
+    let mut is_raw_arr = [false; MAX_STREAMS];
+    let mut dec_jobs: Vec<(usize, usize)> = Vec::with_capacity(ns);
+    let mut total_comp_bytes = 0usize;
+
+    for i in 0..ns {
         let exp = usize::try_from(ol[i]).map_err(|_| Error::CorruptData("stream len overflow"))?;
         let is_raw = (raw_mask >> i) & 1 != 0;
         is_raw_arr[i] = is_raw;
         if exp == 0 && (is_raw || !slices[i].is_empty()) {
-            return Err(Error::CorruptData("empty stream must have raw=0 and comp_len=0"));
+            return Err(Error::CorruptData(
+                "empty stream must have raw=0 and comp_len=0",
+            ));
         }
         if is_raw {
             if slices[i].len() != exp {
                 return Err(Error::CorruptData("raw stream length mismatch"));
             }
-            // Zero-copy: borrow directly from `archive` instead of copying into `owned_streams[i]`!
-        } else {
-            owned_streams[i] = dec.decompress_exact(slices[i], exp)?;
+        } else if exp > 0 {
+            dec_jobs.push((i, exp));
+            total_comp_bytes += slices[i].len();
         }
     }
-    let stream_refs: [&[u8]; NUM_STREAMS] = std::array::from_fn(|i| {
-        if is_raw_arr[i] {
-            slices[i]
-        } else {
-            owned_streams[i].as_slice()
+
+    let threads = opts.threads.max(1);
+    if threads > 1 && dec_jobs.len() >= 2 && total_comp_bytes >= 128 * 1024 {
+        dec_jobs.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+        let nw = threads.min(dec_jobs.len()).min(8);
+        let next = AtomicUsize::new(0);
+        let first_err: Mutex<Option<Error>> = Mutex::new(None);
+        let results: Vec<Mutex<Option<Vec<u8>>>> =
+            (0..ns).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|sc| {
+            let slices_ref = &slices[..ns];
+            let jobs_ref = &dec_jobs;
+            let results_ref = &results;
+            let first_err_ref = &first_err;
+            let next_ref = &next;
+            let backend = hdr.backend;
+            for _ in 0..nw {
+                sc.spawn(move || {
+                    let mut dec = match CodecDecoder::new(backend) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            let mut fe = first_err_ref.lock().unwrap();
+                            if fe.is_none() {
+                                *fe = Some(e);
+                            }
+                            return;
+                        }
+                    };
+                    loop {
+                        if first_err_ref.lock().unwrap().is_some() {
+                            break;
+                        }
+                        let ji = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if ji >= jobs_ref.len() {
+                            break;
+                        }
+                        let (si, exp) = jobs_ref[ji];
+                        match dec.decompress_exact(slices_ref[si], exp) {
+                            Ok(v) => {
+                                *results_ref[si].lock().unwrap() = Some(v);
+                            }
+                            Err(e) => {
+                                let mut fe = first_err_ref.lock().unwrap();
+                                if fe.is_none() {
+                                    *fe = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
         }
-    });
+        for &(si, _) in &dec_jobs {
+            owned_streams[si] = results[si].lock().unwrap().take().unwrap();
+        }
+    } else if !dec_jobs.is_empty() {
+        let mut dec = CodecDecoder::new(hdr.backend)?;
+        for &(si, exp) in &dec_jobs {
+            owned_streams[si] = dec.decompress_exact(slices[si], exp)?;
+        }
+    }
+
+    let stream_refs: Vec<&[u8]> = (0..ns)
+        .map(|i| {
+            if is_raw_arr[i] {
+                slices[i]
+            } else {
+                owned_streams[i].as_slice()
+            }
+        })
+        .collect();
 
     let expected_lens: Vec<usize> = hdr
         .segments
         .iter()
         .map(|s| usize::try_from(s.orig_len).map_err(|_| Error::CorruptData("seg len overflow")))
         .collect::<Result<Vec<_>>>()?;
-    let tmode = match hdr.mode {
-        ArchiveMode::S11 => TransformMode::S11,
-        ArchiveMode::S4 => TransformMode::S4,
-        ArchiveMode::RawFallback => unreachable!(),
-    };
     let has_exc = hdr.flags & FLAG_HAS_EXCEPTIONS != 0;
-    let decoded = transform::decode(
+    let _ = archive;
+    transform::decode_to_sinks(
         &stream_refs,
         &expected_lens,
         refs,
@@ -849,13 +1198,37 @@ pub fn decompress_segments(
         has_exc,
         mpz_adaptive,
         hdr.backend,
-        archive.len(),
-    )?;
+        threads,
+        sinks,
+    )
+}
 
-    let mut out = Vec::with_capacity(decoded.len());
-    for (i, (data, si)) in decoded.into_iter().zip(hdr.segments.iter()).enumerate() {
-        if opts.verify_checksum {
-            let actual = sha256_bytes(&data);
+/// Stream-decompress an archive directly into caller-provided writers (one per segment),
+/// computing and verifying each segment's SHA-256 incrementally without holding decoded
+/// giant segments in heap RAM!
+pub fn decompress_segments_to_writers<W: Write>(
+    archive: &[u8],
+    refs: &[&[u8]],
+    opts: DecompressOptions,
+    writers: Vec<W>,
+) -> Result<Vec<SegmentInfo>> {
+    let mut c = Cursor::new(archive);
+    let hdr = parse_header(archive, &mut c, Some(opts.max_expanded_bytes))?;
+    if writers.len() != hdr.segments.len() {
+        return Err(Error::InvalidArgument(format!(
+            "archive has {} segment(s), got {} writer(s)",
+            hdr.segments.len(),
+            writers.len()
+        )));
+    }
+    let mut sinks: Vec<WriterHashSink<W>> = writers
+        .into_iter()
+        .map(|w| WriterHashSink::new(w, opts.verify_checksum))
+        .collect();
+    decompress_into_sinks(archive, refs, opts, &hdr, &mut c, &mut sinks)?;
+    for (i, (sink, si)) in sinks.into_iter().zip(hdr.segments.iter()).enumerate() {
+        let hash = sink.finish()?;
+        if let Some(actual) = hash {
             if actual != si.sha256 {
                 return Err(Error::ChecksumMismatch {
                     segment: i,
@@ -864,24 +1237,110 @@ pub fn decompress_segments(
                 });
             }
         }
-        out.push(DecodedSegment {
+    }
+    Ok(hdr.segments)
+}
+
+pub fn decompress_segments(
+    archive: &[u8],
+    refs: &[&[u8]],
+    opts: DecompressOptions,
+) -> Result<Vec<DecodedSegment>> {
+    let mut c = Cursor::new(archive);
+    let hdr = parse_header(archive, &mut c, Some(opts.max_expanded_bytes))?;
+
+    let mut sinks: Vec<transform::VecSink> = hdr
+        .segments
+        .iter()
+        .map(|si| {
+            let exp_len = usize::try_from(si.orig_len).unwrap_or(0);
+            let trust_cap = archive.len().saturating_mul(32);
+            let init_cap = exp_len.min(trust_cap.max(1024 * 1024));
+            transform::VecSink::with_capacity(init_cap)
+        })
+        .collect();
+    decompress_into_sinks(archive, refs, opts, &hdr, &mut c, &mut sinks)?;
+
+    let decoded: Vec<Vec<u8>> = sinks.into_iter().map(|s| s.0).collect();
+    let threads = opts.threads.max(1);
+    if opts.verify_checksum {
+        if threads > 1 && decoded.len() > 1 {
+            let first_err: Mutex<Option<Error>> = Mutex::new(None);
+            std::thread::scope(|sc| {
+                for (i, (data, si)) in decoded.iter().zip(hdr.segments.iter()).enumerate() {
+                    let fe_ref = &first_err;
+                    sc.spawn(move || {
+                        let actual = sha256_bytes(data);
+                        if actual != si.sha256 {
+                            let mut fe = fe_ref.lock().unwrap();
+                            if fe.is_none() {
+                                *fe = Some(Error::ChecksumMismatch {
+                                    segment: i,
+                                    expected: si.sha256,
+                                    actual,
+                                });
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(e);
+            }
+        } else {
+            for (i, (data, si)) in decoded.iter().zip(hdr.segments.iter()).enumerate() {
+                let actual = sha256_bytes(data);
+                if actual != si.sha256 {
+                    return Err(Error::ChecksumMismatch {
+                        segment: i,
+                        expected: si.sha256,
+                        actual,
+                    });
+                }
+            }
+        }
+    }
+
+    let out = decoded
+        .into_iter()
+        .zip(hdr.segments)
+        .map(|(data, si)| DecodedSegment {
             kind: si.kind,
             data,
             sha256: si.sha256,
-        });
-    }
+        })
+        .collect();
     Ok(out)
 }
 
-pub fn verify(archive: &[u8], refs: &[&[u8]], max_expanded_bytes: u64) -> Result<ArchiveInfo> {
+/// Streaming archive verification (decodes to `io::sink()` + incremental SHA-256 with bounded RAM).
+pub fn verify_with_opts(
+    archive: &[u8],
+    refs: &[&[u8]],
+    opts: DecompressOptions,
+) -> Result<ArchiveInfo> {
     let info = inspect(archive)?;
-    let _ = decompress_segments(
+    let sinks: Vec<io::Sink> = (0..info.segments.len()).map(|_| io::sink()).collect();
+    let _ = decompress_segments_to_writers(
+        archive,
+        refs,
+        DecompressOptions {
+            verify_checksum: true,
+            ..opts
+        },
+        sinks,
+    )?;
+    Ok(info)
+}
+
+pub fn verify(archive: &[u8], refs: &[&[u8]], max_expanded_bytes: u64) -> Result<ArchiveInfo> {
+    verify_with_opts(
         archive,
         refs,
         DecompressOptions {
             max_expanded_bytes,
             verify_checksum: true,
+            threads: 1,
         },
-    )?;
-    Ok(info)
+    )
 }

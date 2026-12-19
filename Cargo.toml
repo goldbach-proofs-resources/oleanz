@@ -1,6 +1,6 @@
 [package]
 name = "oleanz"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Specialized bit-exact lossless compressor and decompressor for Lean 4 .olean artifacts"
 readme = "README.md"
@@ -18,6 +18,9 @@ rustc-hash = "2.0"
 sha2 = "0.10"
 zstd = "0.13"
 xz2 = { version = "0.1", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

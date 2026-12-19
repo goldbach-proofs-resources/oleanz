@@ -193,6 +193,41 @@ pub fn inspect_object(b: &[u8], at: usize, hdr: &OleanHeader) -> Option<ObjHeade
     })
 }
 
+/// Fast object header reader for Pass 2 when Pass 1 has already validated framing
+/// and proven `has_exceptions == false` (zero UTF-8 rescanning, zero padding checks).
+#[inline(always)]
+pub fn inspect_object_fast(b: &[u8], at: usize, hdr: &OleanHeader) -> ObjHeader {
+    let sz = u16::from_le_bytes([b[at + 4], b[at + 5]]);
+    let other = b[at + 6];
+    let tag = b[at + 7];
+    let raw_len = if tag <= TAG_MAX_CTOR {
+        sz as usize
+    } else if tag == TAG_ARRAY {
+        let n = u64::from_le_bytes(b[at + 8..at + 16].try_into().unwrap()) as usize;
+        24 + n * 8
+    } else if tag == TAG_SCALAR_ARRAY {
+        let n = u64::from_le_bytes(b[at + 8..at + 16].try_into().unwrap()) as usize;
+        24 + n * (other as usize)
+    } else if tag == TAG_STRING {
+        let n = u64::from_le_bytes(b[at + 8..at + 16].try_into().unwrap()) as usize;
+        32 + n
+    } else if tag == TAG_MPZ {
+        let bl = mpz_limb_bytes(&b[at + 8..at + 16], hdr.is_gmp()).unwrap();
+        24 + bl
+    } else {
+        sz as usize
+    };
+    let aligned_len = (raw_len + 7) & !7;
+    ObjHeader {
+        sz,
+        other,
+        tag,
+        raw_len,
+        aligned_len,
+        is_standard: true,
+    }
+}
+
 pub enum AddrIndex {
     /// Direct O(1) lookup for normal dense AST segments (`map[at >> 3] = obj_id + 1`).
     Dense(Vec<u32>),
@@ -240,24 +275,58 @@ pub struct ScannedSegment {
     pub addr_index: AddrIndex,
 }
 
-/// Scan an `.olean` segment and assign sequential object IDs starting at `*next_id`.
-/// Returns `None` if the segment is not a supported/cleanly-framed v1/v2 `.olean`.
-pub fn scan_segment(b: &[u8], next_id: &mut u32) -> Option<ScannedSegment> {
+/// Peek up to 256 objects in a `> 8 MiB` segment to decide up front whether to use
+/// a direct O(1) `Dense` index (dense AST `.olean`) or compact `Sparse` index (giant MPZ `.olean`).
+fn probe_should_use_dense(b: &[u8], header: &OleanHeader) -> bool {
+    if b.len() <= 8 * 1024 * 1024 {
+        return true;
+    }
+    let start = header.header_len + 8;
+    let limit = (start + 64 * 1024).min(b.len());
+    let mut at = start;
+    let mut cnt = 0usize;
+    while at < limit && cnt < 256 {
+        let Some(oh) = inspect_object(b, at, header) else {
+            return false;
+        };
+        if oh.aligned_len >= 16 * 1024 {
+            return false;
+        }
+        at += oh.aligned_len;
+        cnt += 1;
+    }
+    let span = at - start;
+    cnt > 0 && span <= cnt.saturating_mul(256)
+}
+
+/// Scan an `.olean` segment, assign sequential object IDs starting at `*next_id`,
+/// and invoke `on_obj(header, id, at, &oh, &live_addr_index)` for each object so
+/// callers can fuse Pass 1 and Pass 1b (DFS stack simulation + ref counting) in one pass.
+pub fn scan_segment_with<F>(
+    b: &[u8],
+    next_id: &mut u32,
+    mut on_obj: F,
+) -> Option<ScannedSegment>
+where
+    F: FnMut(&OleanHeader, u32, usize, &ObjHeader, &AddrIndex),
+{
     if b.len() & 7 != 0 {
         return None;
     }
     let header = OleanHeader::parse(b)?;
     let n_words = b.len() >> 3;
-    let use_direct_dense = b.len() <= 8 * 1024 * 1024;
-    let mut dense_map = if use_direct_dense {
-        vec![0u32; n_words]
+    let start_id = *next_id;
+    let use_direct_dense = probe_should_use_dense(b, &header);
+    let mut addr_index = if use_direct_dense {
+        AddrIndex::Dense(vec![0u32; n_words])
     } else {
-        Vec::new()
+        AddrIndex::Sparse {
+            start_id,
+            word_offs: Vec::new(),
+        }
     };
-    let mut sparse_offs: Vec<u32> = Vec::new();
 
     let mut at = header.header_len + 8;
-    let start_id = *next_id;
     let mut has_exceptions = false;
     let mut mpz_bytes = 0u64;
     let mut max_mpz_bytes = 0usize;
@@ -265,11 +334,6 @@ pub fn scan_segment(b: &[u8], next_id: &mut u32) -> Option<ScannedSegment> {
         let id = *next_id;
         *next_id = id.checked_add(1)?;
         let word_off = at >> 3;
-        if use_direct_dense {
-            dense_map[word_off] = id.checked_add(1)?;
-        } else {
-            sparse_offs.push(u32::try_from(word_off).ok()?);
-        }
         let oh = inspect_object(b, at, &header)?;
         if !oh.is_standard {
             has_exceptions = true;
@@ -281,26 +345,34 @@ pub fn scan_segment(b: &[u8], next_id: &mut u32) -> Option<ScannedSegment> {
                 max_mpz_bytes = limbs;
             }
         }
+        // Invoke callback BEFORE inserting `id` (or note `tid < id` is always guaranteed anyway).
+        on_obj(&header, id, at, &oh, &addr_index);
+        match &mut addr_index {
+            AddrIndex::Dense(map) => {
+                map[word_off] = id.checked_add(1)?;
+            }
+            AddrIndex::Sparse { word_offs, .. } => {
+                word_offs.push(u32::try_from(word_off).ok()?);
+            }
+        }
         at += oh.aligned_len;
     }
 
     let obj_count = *next_id - start_id;
-    let addr_index = if use_direct_dense {
-        AddrIndex::Dense(dense_map)
-    } else if (obj_count as usize).saturating_mul(16) >= n_words {
-        // Dense AST segment (> 8 MiB, avg obj <= 128 B): build direct O(1) map for speed.
-        let mut map = vec![0u32; n_words];
-        for (i, &w) in sparse_offs.iter().enumerate() {
-            map[w as usize] = start_id + i as u32 + 1;
+    if let AddrIndex::Sparse {
+        start_id: sid,
+        ref word_offs,
+    } = addr_index
+    {
+        if (obj_count as usize).saturating_mul(16) >= n_words {
+            // Segment turned out dense after a sparse prefix: upgrade to O(1) Dense for Pass 2.
+            let mut map = vec![0u32; n_words];
+            for (i, &w) in word_offs.iter().enumerate() {
+                map[w as usize] = sid + i as u32 + 1;
+            }
+            addr_index = AddrIndex::Dense(map);
         }
-        AddrIndex::Dense(map)
-    } else {
-        // Sparse giant segment (e.g. MPZ/ScalarArray-dominated): keep compact sorted table!
-        AddrIndex::Sparse {
-            start_id,
-            word_offs: sparse_offs,
-        }
-    };
+    }
 
     Some(ScannedSegment {
         header,
@@ -311,4 +383,10 @@ pub fn scan_segment(b: &[u8], next_id: &mut u32) -> Option<ScannedSegment> {
         max_mpz_bytes,
         addr_index,
     })
+}
+
+/// Scan an `.olean` segment and assign sequential object IDs starting at `*next_id`.
+/// Returns `None` if the segment is not a supported/cleanly-framed v1/v2 `.olean`.
+pub fn scan_segment(b: &[u8], next_id: &mut u32) -> Option<ScannedSegment> {
+    scan_segment_with(b, next_id, |_, _, _, _, _| {})
 }

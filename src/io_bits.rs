@@ -105,6 +105,59 @@ pub fn get_pv(b: &[u8], pos: &mut usize) -> Result<u64> {
     }
 }
 
+/// Prefix-varint split into separate `lead` (1 byte per value) and `tail`
+/// (continuation bytes) streams so LZ77/FSE can model structural codes cleanly.
+#[inline(always)]
+pub fn put_pv_split(lead: &mut Vec<u8>, tail: &mut Vec<u8>, v: u64) {
+    if v < PV_1 {
+        lead.push(v as u8);
+    } else if v < PV_2 {
+        let x = (v - PV_1) as u32;
+        lead.push(192 + (x >> 8) as u8);
+        tail.push((x & 0xff) as u8);
+    } else if v < PV_3 {
+        let x = (v - PV_2) as u32;
+        lead.push(248 + (x >> 16) as u8);
+        tail.push(((x >> 8) & 0xff) as u8);
+        tail.push((x & 0xff) as u8);
+    } else {
+        lead.push(255);
+        put_uleb(tail, v - PV_3);
+    }
+}
+
+#[inline(always)]
+pub fn get_pv_split(
+    lead: &[u8],
+    lpos: &mut usize,
+    tail: &[u8],
+    tpos: &mut usize,
+) -> Result<u64> {
+    let c = *lead
+        .get(*lpos)
+        .ok_or(Error::UnexpectedEof("prefix-varint-lead"))? as u64;
+    *lpos += 1;
+    if c < 192 {
+        Ok(c)
+    } else if c < 248 {
+        let lo = *tail
+            .get(*tpos)
+            .ok_or(Error::UnexpectedEof("prefix-varint2-tail"))? as u64;
+        *tpos += 1;
+        Ok(PV_1 + ((c - 192) << 8) + lo)
+    } else if c < 255 {
+        let s = tail
+            .get(*tpos..*tpos + 2)
+            .ok_or(Error::UnexpectedEof("prefix-varint3-tail"))?;
+        *tpos += 2;
+        Ok(PV_2 + ((c - 248) << 16) + ((s[0] as u64) << 8) + (s[1] as u64))
+    } else {
+        let tail_v = get_uleb(tail, tpos)?;
+        PV_3.checked_add(tail_v)
+            .ok_or(Error::CorruptData("prefix-varint overflow"))
+    }
+}
+
 pub struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,

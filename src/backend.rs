@@ -146,6 +146,53 @@ impl CodecDecoder {
         }
     }
 
+    /// Decompress `data` into `dst` (which must have length == expected decoded length).
+    /// Intended for bounded chunks (e.g. `<= 512 KiB` adaptive MPZ chunks) decoded in parallel.
+    pub fn decompress_exact_into(&mut self, data: &[u8], dst: &mut [u8]) -> Result<()> {
+        let expected_len = dst.len();
+        if expected_len == 0 {
+            if data.is_empty() {
+                return Ok(());
+            }
+            return Err(Error::CorruptData("non-empty payload for zero-length stream"));
+        }
+        match self.backend {
+            Backend::None => {
+                if data.len() != expected_len {
+                    return Err(Error::CorruptData("raw stream length mismatch"));
+                }
+                dst.copy_from_slice(data);
+                Ok(())
+            }
+            Backend::Zstd => {
+                let safe_bulk_cap = data.len().saturating_mul(64).max(1024 * 1024);
+                if expected_len <= safe_bulk_cap {
+                    let n = self
+                        .zstd
+                        .as_mut()
+                        .expect("zstd decompressor initialized")
+                        .decompress_to_buffer(data, dst)
+                        .map_err(|e| Error::Codec(format!("zstd decompress: {e}")))?;
+                    if n != expected_len {
+                        return Err(Error::CorruptData("zstd decoded length mismatch"));
+                    }
+                    Ok(())
+                } else {
+                    let dec = zstd::stream::read::Decoder::new(data)
+                        .map_err(|e| Error::Codec(format!("zstd stream init: {e}")))?;
+                    let chunk = read_exact_bounded(dec, expected_len, "zstd")?;
+                    dst.copy_from_slice(&chunk);
+                    Ok(())
+                }
+            }
+            Backend::Xz => {
+                let chunk = decompress_xz_exact(data, expected_len)?;
+                dst.copy_from_slice(&chunk);
+                Ok(())
+            }
+        }
+    }
+
     /// Decompress `data` into exactly `expected_len` bytes and append directly into `out`.
     /// Intended for bounded chunks (e.g. `<= 512 KiB` adaptive MPZ chunks) to avoid extra copies.
     pub fn decompress_exact_append(
@@ -160,47 +207,13 @@ impl CodecDecoder {
             }
             return Err(Error::CorruptData("non-empty payload for zero-length stream"));
         }
-        match self.backend {
-            Backend::None => {
-                if data.len() != expected_len {
-                    return Err(Error::CorruptData("raw stream length mismatch"));
-                }
-                out.extend_from_slice(data);
-                Ok(())
-            }
-            Backend::Zstd => {
-                let safe_bulk_cap = data.len().saturating_mul(64).max(1024 * 1024);
-                if expected_len <= safe_bulk_cap {
-                    let base = out.len();
-                    out.resize(base + expected_len, 0);
-                    let n = self
-                        .zstd
-                        .as_mut()
-                        .expect("zstd decompressor initialized")
-                        .decompress_to_buffer(data, &mut out[base..base + expected_len])
-                        .map_err(|e| {
-                            out.truncate(base);
-                            Error::Codec(format!("zstd decompress: {e}"))
-                        })?;
-                    if n != expected_len {
-                        out.truncate(base);
-                        return Err(Error::CorruptData("zstd decoded length mismatch"));
-                    }
-                    Ok(())
-                } else {
-                    let dec = zstd::stream::read::Decoder::new(data)
-                        .map_err(|e| Error::Codec(format!("zstd stream init: {e}")))?;
-                    let chunk = read_exact_bounded(dec, expected_len, "zstd")?;
-                    out.extend_from_slice(&chunk);
-                    Ok(())
-                }
-            }
-            Backend::Xz => {
-                let chunk = decompress_xz_exact(data, expected_len)?;
-                out.extend_from_slice(&chunk);
-                Ok(())
-            }
+        let base = out.len();
+        out.resize(base + expected_len, 0);
+        if let Err(e) = self.decompress_exact_into(data, &mut out[base..base + expected_len]) {
+            out.truncate(base);
+            return Err(e);
         }
+        Ok(())
     }
 }
 
