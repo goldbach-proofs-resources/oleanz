@@ -19,11 +19,14 @@
 //!     (`BitPlane(B)` and `GrayBitPlane(B)`),
 //!   - Instant zero-chunk elision (`AllZero`) and high-entropy zero-copy
 //!     passthrough (`Raw`).
+//!
 //! Peak working memory is bounded to ~1.5 MiB regardless of total `mpz` size.
 
 use crate::backend::{Backend, CodecDecoder, CodecEncoder};
 use crate::error::{Error, Result};
 use crate::io_bits::{get_uleb, put_uleb, take_slice, take_u8};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 pub const MPZ_ADAPTIVE_CHUNK_BYTES: usize = 512 * 1024;
 /// Minimum single-MPZ limb size to apply chunked adaptive framing (smaller MPZs
@@ -38,6 +41,7 @@ const MODE_ALL_ZERO: u8 = 1;
 const MODE_BACKEND_PLAIN: u8 = 2;
 const MODE_BACKEND_BITPLANE: u8 = 3;
 const MODE_BACKEND_GRAY_BITPLANE: u8 = 4;
+const MODE_BACKEND_SEL_GRAY_BITPLANE: u8 = 5;
 
 pub const MIN_BITPLANE_WIDTH: usize = 2;
 pub const MAX_BITPLANE_WIDTH: usize = 128;
@@ -133,6 +137,7 @@ fn deposit_bits_u64(block: &mut [u8], bit_off: usize, width: usize, val: u64) {
 /// output contains `width` contiguous bit-planes of `n_blocks` bytes each, followed by verbatim
 /// `src.len() % width` tail bytes. Tiling in 64-block cache lines prevents L1 4K-aliasing misses
 /// when `width` is large (e.g. 32, 64, 128).
+#[allow(clippy::needless_range_loop)]
 pub fn bitplane_forward(src: &[u8], width: usize, out: &mut Vec<u8>) {
     debug_assert!((MIN_BITPLANE_WIDTH..=MAX_BITPLANE_WIDTH).contains(&width));
     out.clear();
@@ -281,18 +286,129 @@ pub fn gray_xor_planes_inverse(planes: &mut [u8], width: usize) {
     }
 }
 
-/// Cache-tiled exact inverse of [`bitplane_forward`], appending `src.len()` restored bytes to `out`.
-pub fn bitplane_inverse_append(src: &[u8], width: usize, out: &mut Vec<u8>) {
+#[inline(always)]
+fn sel_gray_mask_bytes(width: usize) -> usize {
+    width.saturating_sub(1).div_ceil(8)
+}
+
+/// Apply selective adjacent-plane Gray XOR (`plane[r] ^= plane[r + 1]` iff bit `r` of `mask` is 1)
+/// in-place on the output of [`bitplane_forward`].
+pub fn sel_gray_xor_planes_forward(planes: &mut [u8], width: usize, mask: &[u8]) {
+    let n_blocks = planes.len() / width;
+    if n_blocks == 0 || width < 2 {
+        return;
+    }
+    for r in 0..(width - 1) {
+        if (mask[r >> 3] >> (r & 7)) & 1 == 0 {
+            continue;
+        }
+        let (left, right) = planes.split_at_mut((r + 1) * n_blocks);
+        let dst = &mut left[r * n_blocks..(r + 1) * n_blocks];
+        let nxt = &right[..n_blocks];
+        for (a, &b) in dst.iter_mut().zip(nxt.iter()) {
+            *a ^= b;
+        }
+    }
+}
+
+/// Exact inverse of [`sel_gray_xor_planes_forward`] in-place (`r` descending from `width-2` to `0`).
+pub fn sel_gray_xor_planes_inverse(planes: &mut [u8], width: usize, mask: &[u8]) {
+    let n_blocks = planes.len() / width;
+    if n_blocks == 0 || width < 2 {
+        return;
+    }
+    for r in (0..(width - 1)).rev() {
+        if (mask[r >> 3] >> (r & 7)) & 1 == 0 {
+            continue;
+        }
+        let (left, right) = planes.split_at_mut((r + 1) * n_blocks);
+        let dst = &mut left[r * n_blocks..(r + 1) * n_blocks];
+        let nxt = &right[..n_blocks];
+        for (a, &b) in dst.iter_mut().zip(nxt.iter()) {
+            *a ^= b;
+        }
+    }
+}
+
+/// Choose per-plane Gray-XOR mask on a bit-plane-transposed buffer (samples up to 64 KiB
+/// evenly distributed across the full 512 KiB chunk so the mask never overfits a single 16 KiB slice).
+/// Returns `(mask, mask_len, all_zero, all_one, mean_h_raw, mean_h_gray, mean_h_sel)`.
+fn compute_sel_gray_mask(
+    planes: &[u8],
+    width: usize,
+) -> ([u8; 16], usize, bool, bool, f64, f64, f64) {
+    let mut mask = [0u8; 16];
+    let mlen = sel_gray_mask_bytes(width);
+    let n_blocks = planes.len() / width;
+    if n_blocks == 0 || width < 2 {
+        return (mask, mlen, true, false, 1.0, 1.0, 1.0);
+    }
+    // Sample evenly across the entire chunk (step chosen so total inspected bytes <= ~64 KiB).
+    let max_per_plane = (64 * 1024 / width).max(64);
+    let step = (n_blocks / max_per_plane).max(1);
+    let sampled_bytes = n_blocks.div_ceil(step);
+    let plane_bits = (sampled_bytes * 8) as f64;
+
+    let mut set_count = 0usize;
+    let mut sum_raw = 0.0f64;
+    let mut sum_gray = 0.0f64;
+    let mut sum_sel = 0.0f64;
+    for r in 0..(width - 1) {
+        let p0 = &planes[r * n_blocks..(r + 1) * n_blocks];
+        let p1 = &planes[(r + 1) * n_blocks..(r + 2) * n_blocks];
+        let mut ones_raw = 0u32;
+        let mut ones_xor = 0u32;
+        if step == 1 {
+            for (&a, &b) in p0.iter().zip(p1.iter()) {
+                ones_raw += a.count_ones();
+                ones_xor += (a ^ b).count_ones();
+            }
+        } else {
+            let mut i = 0usize;
+            while i < n_blocks {
+                let a = p0[i];
+                let b = p1[i];
+                ones_raw += a.count_ones();
+                ones_xor += (a ^ b).count_ones();
+                i += step;
+            }
+        }
+        let h_raw = h2(ones_raw as f64 / plane_bits);
+        let h_xor = h2(ones_xor as f64 / plane_bits);
+        sum_raw += h_raw;
+        sum_gray += h_xor;
+        if h_xor + 0.025 < h_raw {
+            mask[r >> 3] |= 1u8 << (r & 7);
+            set_count += 1;
+            sum_sel += h_xor;
+        } else {
+            sum_sel += h_raw;
+        }
+    }
+    let denom = (width - 1) as f64;
+    (
+        mask,
+        mlen,
+        set_count == 0,
+        set_count == width - 1,
+        sum_raw / denom,
+        sum_gray / denom,
+        sum_sel / denom,
+    )
+}
+
+/// Cache-tiled exact inverse of [`bitplane_forward`], writing `src.len()` restored bytes into `dst`.
+#[allow(clippy::needless_range_loop)]
+pub fn bitplane_inverse_into(src: &[u8], width: usize, dst: &mut [u8]) {
     debug_assert!((MIN_BITPLANE_WIDTH..=MAX_BITPLANE_WIDTH).contains(&width));
-    let base = out.len();
-    out.resize(base + src.len(), 0);
-    let dst = &mut out[base..];
+    debug_assert_eq!(src.len(), dst.len());
     let n_blocks = src.len() / width;
     let main_len = n_blocks * width;
     if n_blocks == 0 {
         dst.copy_from_slice(src);
         return;
     }
+    dst[..main_len].fill(0);
 
     let mut tile = [[0u8; TILE_BLOCKS]; MAX_BITPLANE_WIDTH];
 
@@ -382,6 +498,13 @@ pub fn bitplane_inverse_append(src: &[u8], width: usize, out: &mut Vec<u8>) {
     if main_len < src.len() {
         dst[main_len..].copy_from_slice(&src[main_len..]);
     }
+}
+
+/// Cache-tiled exact inverse of [`bitplane_forward`], appending `src.len()` restored bytes to `out`.
+pub fn bitplane_inverse_append(src: &[u8], width: usize, out: &mut Vec<u8>) {
+    let base = out.len();
+    out.resize(base + src.len(), 0);
+    bitplane_inverse_into(src, width, &mut out[base..]);
 }
 
 #[inline(always)]
@@ -558,16 +681,29 @@ fn detect_bitplane_candidate(probe: &[u8]) -> Option<BitPlaneCandidate> {
 pub struct MpzEncoder {
     backend: Backend,
     level: i32,
+    allow_sel_gray: bool,
+    threads: usize,
     zstd_main: Option<zstd::bulk::Compressor<'static>>,
     zstd_probe: Option<zstd::bulk::Compressor<'static>>,
     scratch_transform: Vec<u8>,
     scratch_probe_tr: Vec<u8>,
     scratch_comp: Vec<u8>,
     scratch_probe_c: Vec<u8>,
+    /// Reusable worker encoders (preserving `ZSTD_CCtx` + scratch across hundreds of MPZs!).
+    workers: Vec<MpzEncoder>,
 }
 
 impl MpzEncoder {
     pub fn new(backend: Backend, level: i32) -> Result<Self> {
+        Self::new_with_opts(backend, level, false, 1)
+    }
+
+    pub fn new_with_opts(
+        backend: Backend,
+        level: i32,
+        allow_sel_gray: bool,
+        threads: usize,
+    ) -> Result<Self> {
         let (zstd_main, zstd_probe) = if backend == Backend::Zstd {
             let lvl = level.clamp(1, 22);
             let main = zstd::bulk::Compressor::new(lvl)
@@ -581,12 +717,15 @@ impl MpzEncoder {
         Ok(Self {
             backend,
             level,
+            allow_sel_gray,
+            threads: threads.max(1),
             zstd_main,
             zstd_probe,
             scratch_transform: Vec::new(),
             scratch_probe_tr: Vec::new(),
             scratch_comp: Vec::new(),
             scratch_probe_c: Vec::new(),
+            workers: Vec::new(),
         })
     }
 
@@ -638,6 +777,7 @@ impl MpzEncoder {
 
     /// Encode one Lean `TAG_MPZ` object (`meta8` + `limbs`) directly into `out`
     /// without creating an intermediate uncompressed whole-file `mpz` buffer.
+    /// Uses bounded-memory parallel waves when `self.threads > 1` and `limbs` spans multiple chunks.
     pub fn encode_mpz(&mut self, out: &mut Vec<u8>, meta8: &[u8], limbs: &[u8]) -> Result<()> {
         out.extend_from_slice(meta8);
         if limbs.is_empty() {
@@ -649,12 +789,81 @@ impl MpzEncoder {
             return Ok(());
         }
 
-        let mut off = 0usize;
-        while off < limbs.len() {
-            let end = (off + MPZ_ADAPTIVE_CHUNK_BYTES).min(limbs.len());
-            let chunk = &limbs[off..end];
-            self.encode_chunk(out, chunk)?;
-            off = end;
+        let n_chunks = limbs.len().div_ceil(MPZ_ADAPTIVE_CHUNK_BYTES);
+        if self.threads <= 1 || n_chunks < 2 {
+            let mut off = 0usize;
+            while off < limbs.len() {
+                let end = (off + MPZ_ADAPTIVE_CHUNK_BYTES).min(limbs.len());
+                self.encode_chunk(out, &limbs[off..end])?;
+                off = end;
+            }
+            return Ok(());
+        }
+
+        let wave_chunks = (self.threads * 4).clamp(8, 64);
+        let max_nw = self.threads.min(n_chunks);
+        while self.workers.len() < max_nw {
+            self.workers.push(MpzEncoder::new_with_opts(
+                self.backend,
+                self.level,
+                self.allow_sel_gray,
+                1,
+            )?);
+        }
+
+        let mut chunk_idx = 0usize;
+        while chunk_idx < n_chunks {
+            let wave_len = (n_chunks - chunk_idx).min(wave_chunks);
+            let nw = self.threads.min(wave_len);
+            let next = AtomicUsize::new(0);
+            let first_err: Mutex<Option<Error>> = Mutex::new(None);
+            let slots: Vec<Mutex<Option<Vec<u8>>>> =
+                (0..wave_len).map(|_| Mutex::new(None)).collect();
+            let base_off = chunk_idx * MPZ_ADAPTIVE_CHUNK_BYTES;
+
+            std::thread::scope(|sc| {
+                let next_ref = &next;
+                let first_err_ref = &first_err;
+                let slots_ref = &slots;
+                for worker in &mut self.workers[..nw] {
+                    sc.spawn(move || loop {
+                        if first_err_ref.lock().unwrap().is_some() {
+                            break;
+                        }
+                        let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if i >= wave_len {
+                            break;
+                        }
+                        let c_off = base_off + i * MPZ_ADAPTIVE_CHUNK_BYTES;
+                        let c_end = (c_off + MPZ_ADAPTIVE_CHUNK_BYTES).min(limbs.len());
+                        let mut buf = Vec::new();
+                        match worker.encode_chunk(&mut buf, &limbs[c_off..c_end]) {
+                            Ok(()) => {
+                                *slots_ref[i].lock().unwrap() = Some(buf);
+                            }
+                            Err(e) => {
+                                let mut fe = first_err_ref.lock().unwrap();
+                                if fe.is_none() {
+                                    *fe = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(e);
+            }
+            for slot in slots {
+                let buf = slot
+                    .into_inner()
+                    .unwrap()
+                    .expect("wave chunk must be populated");
+                out.extend_from_slice(&buf);
+            }
+            chunk_idx += wave_len;
         }
         Ok(())
     }
@@ -667,51 +876,75 @@ impl MpzEncoder {
             return Ok(());
         }
 
-        // 2. Detect unsigned OR signed (Gray-XOR) periodic fixed bit-width structure.
+        // 2. Detect unsigned OR signed (Gray-XOR / full-chunk Selective-Gray) periodic bit-width.
         if let Some(cand) = detect_bitplane_candidate(probe) {
             let width = cand.width;
-            // Quick probe bake-off on the 16 KiB dense slice (~0.1 ms) comparing
-            // plain vs BitPlane(width) vs GrayBitPlane(width) so we pick the true winner!
-            let chosen_mode: Option<u8> = if self.backend == Backend::Zstd && chunk.len() >= 32 * 1024 {
-                let p_plain = self.probe_zstd1_len(probe)?;
-                let mut probe_tr = std::mem::take(&mut self.scratch_probe_tr);
-                bitplane_forward(probe, width, &mut probe_tr);
-                let p_bp = self.probe_zstd1_len(&probe_tr)?;
-                gray_xor_planes_forward(&mut probe_tr, width);
-                let p_gray = self.probe_zstd1_len(&probe_tr)?;
-                self.scratch_probe_tr = probe_tr;
+            let probe_winner: Option<u8> =
+                if self.backend == Backend::Zstd && chunk.len() >= 32 * 1024 {
+                    let p_plain = self.probe_zstd1_len(probe)?;
+                    let mut probe_tr = std::mem::take(&mut self.scratch_probe_tr);
+                    bitplane_forward(probe, width, &mut probe_tr);
+                    let p_bp = self.probe_zstd1_len(&probe_tr)?;
+                    gray_xor_planes_forward(&mut probe_tr, width);
+                    let p_gray = self.probe_zstd1_len(&probe_tr)?;
+                    self.scratch_probe_tr = probe_tr;
 
-                let (best_len, best_mode) = if p_gray < p_bp {
-                    (p_gray, MODE_BACKEND_GRAY_BITPLANE)
+                    let (best_len, best_mode) = if p_gray < p_bp {
+                        (p_gray, MODE_BACKEND_GRAY_BITPLANE)
+                    } else {
+                        (p_bp, MODE_BACKEND_BITPLANE)
+                    };
+                    if best_len + (p_plain / 50) < p_plain {
+                        Some(best_mode)
+                    } else {
+                        None
+                    }
                 } else {
-                    (p_bp, MODE_BACKEND_BITPLANE)
+                    Some(if cand.prefer_gray {
+                        MODE_BACKEND_GRAY_BITPLANE
+                    } else {
+                        MODE_BACKEND_BITPLANE
+                    })
                 };
-                if best_len + (p_plain / 50) < p_plain {
-                    Some(best_mode)
-                } else {
-                    None
-                }
-            } else {
-                Some(if cand.prefer_gray {
-                    MODE_BACKEND_GRAY_BITPLANE
-                } else {
-                    MODE_BACKEND_BITPLANE
-                })
-            };
 
-            if let Some(mode) = chosen_mode {
+            if let Some(base_mode) = probe_winner {
                 let mut tr_buf = std::mem::take(&mut self.scratch_transform);
                 bitplane_forward(chunk, width, &mut tr_buf);
-                if mode == MODE_BACKEND_GRAY_BITPLANE {
+                let mut mode = base_mode;
+                let mut mask_opt: Option<([u8; 16], usize)> = None;
+
+                if self.allow_sel_gray {
+                    // Evaluate selective Gray-XOR across the FULL 512 KiB chunk (never overfits
+                    // the 16 KiB probe!) and only activate when it clearly beats BOTH pure
+                    // BitPlane and full GrayBitPlane in mean per-plane entropy!
+                    let (mask, mlen, all_zero_m, all_one_m, h_raw, h_gray, h_sel) =
+                        compute_sel_gray_mask(&tr_buf, width);
+                    if !all_zero_m
+                        && !all_one_m
+                        && h_sel + 0.015 < h_raw
+                        && h_sel + 0.015 < h_gray
+                    {
+                        sel_gray_xor_planes_forward(&mut tr_buf, width, &mask[..mlen]);
+                        mode = MODE_BACKEND_SEL_GRAY_BITPLANE;
+                        mask_opt = Some((mask, mlen));
+                    } else if mode == MODE_BACKEND_GRAY_BITPLANE {
+                        gray_xor_planes_forward(&mut tr_buf, width);
+                    }
+                } else if mode == MODE_BACKEND_GRAY_BITPLANE {
                     gray_xor_planes_forward(&mut tr_buf, width);
                 }
+
                 let mut comp_buf = std::mem::take(&mut self.scratch_comp);
                 let res = self.compress_into_buf(&tr_buf, &mut comp_buf);
                 self.scratch_transform = tr_buf;
                 res?;
-                if comp_buf.len() + 4 < chunk.len() {
+                let hdr_overhead = 4 + mask_opt.map(|(_, l)| l).unwrap_or(0);
+                if comp_buf.len() + hdr_overhead < chunk.len() {
                     out.push(mode);
                     out.push(width as u8);
+                    if let Some((mask, mlen)) = mask_opt {
+                        out.extend_from_slice(&mask[..mlen]);
+                    }
                     put_uleb(out, comp_buf.len() as u64);
                     out.extend_from_slice(&comp_buf);
                     self.scratch_comp = comp_buf;
@@ -754,30 +987,190 @@ impl MpzEncoder {
     }
 }
 
+enum ChunkKind<'a> {
+    Raw(&'a [u8]),
+    AllZero,
+    Plain(&'a [u8]),
+    BitPlane {
+        width: usize,
+        comp: &'a [u8],
+    },
+    GrayBitPlane {
+        width: usize,
+        comp: &'a [u8],
+    },
+    SelGrayBitPlane {
+        width: usize,
+        mask: &'a [u8],
+        comp: &'a [u8],
+    },
+}
+
+struct ChunkSpec<'a> {
+    len: usize,
+    kind: ChunkKind<'a>,
+}
+
+fn parse_chunk_spec<'a>(src: &'a [u8], pos: &mut usize, chunk_len: usize) -> Result<ChunkSpec<'a>> {
+    let mode = take_u8(src, pos, "mpz.chunk_mode")?;
+    let kind = match mode {
+        MODE_RAW => ChunkKind::Raw(take_slice(src, pos, chunk_len, "mpz.chunk_raw")?),
+        MODE_ALL_ZERO => ChunkKind::AllZero,
+        MODE_BACKEND_PLAIN => {
+            let clen = usize::try_from(get_uleb(src, pos)?)
+                .map_err(|_| Error::CorruptData("mpz chunk comp_len overflow"))?;
+            ChunkKind::Plain(take_slice(src, pos, clen, "mpz.chunk_plain")?)
+        }
+        MODE_BACKEND_BITPLANE | MODE_BACKEND_GRAY_BITPLANE => {
+            let width = take_u8(src, pos, "mpz.bitplane_width")? as usize;
+            if !(MIN_BITPLANE_WIDTH..=MAX_BITPLANE_WIDTH).contains(&width) {
+                return Err(Error::CorruptData("invalid mpz bit-plane width"));
+            }
+            let clen = usize::try_from(get_uleb(src, pos)?)
+                .map_err(|_| Error::CorruptData("mpz bitplane comp_len overflow"))?;
+            let comp = take_slice(src, pos, clen, "mpz.chunk_bitplane")?;
+            if mode == MODE_BACKEND_GRAY_BITPLANE {
+                ChunkKind::GrayBitPlane { width, comp }
+            } else {
+                ChunkKind::BitPlane { width, comp }
+            }
+        }
+        MODE_BACKEND_SEL_GRAY_BITPLANE => {
+            let width = take_u8(src, pos, "mpz.sel_gray_width")? as usize;
+            if !(MIN_BITPLANE_WIDTH..=MAX_BITPLANE_WIDTH).contains(&width) {
+                return Err(Error::CorruptData("invalid mpz bit-plane width"));
+            }
+            let mlen = sel_gray_mask_bytes(width);
+            let mask = take_slice(src, pos, mlen, "mpz.sel_gray_mask")?;
+            let rem_bits = (width - 1) & 7;
+            if rem_bits != 0 && (mask[mlen - 1] >> rem_bits) != 0 {
+                return Err(Error::CorruptData("reserved sel_gray mask bits set"));
+            }
+            let clen = usize::try_from(get_uleb(src, pos)?)
+                .map_err(|_| Error::CorruptData("mpz sel_gray comp_len overflow"))?;
+            let comp = take_slice(src, pos, clen, "mpz.chunk_sel_gray")?;
+            ChunkKind::SelGrayBitPlane { width, mask, comp }
+        }
+        _ => return Err(Error::CorruptData("unknown mpz adaptive chunk mode")),
+    };
+    Ok(ChunkSpec {
+        len: chunk_len,
+        kind,
+    })
+}
+
+fn decode_chunk_into(
+    spec: &ChunkSpec<'_>,
+    dec: &mut CodecDecoder,
+    scratch: &mut Vec<u8>,
+    dst: &mut [u8],
+) -> Result<()> {
+    debug_assert_eq!(dst.len(), spec.len);
+    match spec.kind {
+        ChunkKind::Raw(raw) => {
+            dst.copy_from_slice(raw);
+            Ok(())
+        }
+        ChunkKind::AllZero => {
+            dst.fill(0);
+            Ok(())
+        }
+        ChunkKind::Plain(comp) => dec.decompress_exact_into(comp, dst),
+        ChunkKind::BitPlane { width, comp } => {
+            scratch.resize(spec.len, 0);
+            dec.decompress_exact_into(comp, &mut scratch[..spec.len])?;
+            bitplane_inverse_into(&scratch[..spec.len], width, dst);
+            Ok(())
+        }
+        ChunkKind::GrayBitPlane { width, comp } => {
+            scratch.resize(spec.len, 0);
+            dec.decompress_exact_into(comp, &mut scratch[..spec.len])?;
+            gray_xor_planes_inverse(&mut scratch[..spec.len], width);
+            bitplane_inverse_into(&scratch[..spec.len], width, dst);
+            Ok(())
+        }
+        ChunkKind::SelGrayBitPlane { width, mask, comp } => {
+            scratch.resize(spec.len, 0);
+            dec.decompress_exact_into(comp, &mut scratch[..spec.len])?;
+            sel_gray_xor_planes_inverse(&mut scratch[..spec.len], width, mask);
+            bitplane_inverse_into(&scratch[..spec.len], width, dst);
+            Ok(())
+        }
+    }
+}
+
+/// Streaming output chunk produced by [`MpzDecoder::decode_limbs_streaming`].
+pub enum LimbsChunk<'a> {
+    Bytes(&'a [u8]),
+    Zeros(usize),
+}
+
 pub struct MpzDecoder {
+    backend: Backend,
+    threads: usize,
     dec: CodecDecoder,
     scratch: Vec<u8>,
+    chunk_buf: Vec<u8>,
+    /// Reusable worker decoders + scratch buffers & wave buffers across multiple MPZs.
+    workers: Vec<(CodecDecoder, Vec<u8>)>,
+    wave_cur: Vec<u8>,
+    wave_prev: Vec<u8>,
 }
 
 impl MpzDecoder {
     pub fn new(backend: Backend) -> Result<Self> {
+        Self::new_with_threads(backend, 1)
+    }
+
+    pub fn new_with_threads(backend: Backend, threads: usize) -> Result<Self> {
         Ok(Self {
+            backend,
+            threads: threads.max(1),
             dec: CodecDecoder::new(backend)?,
             scratch: Vec::new(),
+            chunk_buf: Vec::new(),
+            workers: Vec::new(),
+            wave_cur: Vec::new(),
+            wave_prev: Vec::new(),
         })
     }
 
     /// Decode one adaptive `TAG_MPZ`'s limbs (`limb_bytes` bytes) from `src[*pos..]`
-    /// directly into `out`, using at most `MPZ_ADAPTIVE_CHUNK_BYTES` scratch memory.
-    pub fn decode_limbs_into(
+    /// via a single streaming callback, using bounded RAM even on multi-gigabyte MPZs,
+    /// and parallelizing across waves when `threads > 1`.
+    /// Returns `(lo8, high_all_zero)` for `SemState::record_mpz_summary`.
+    pub fn decode_limbs_streaming<F>(
         &mut self,
         src: &[u8],
         pos: &mut usize,
         limb_bytes: usize,
-        out: &mut Vec<u8>,
-    ) -> Result<()> {
+        mut emit: F,
+    ) -> Result<(u64, bool)>
+    where
+        F: FnMut(LimbsChunk<'_>) -> Result<()>,
+    {
+        let mut lo_bytes = [0u8; 8];
+        let mut seen = 0usize;
+        let mut high_all_zero = true;
+
+        let mut observe = |data: &[u8], is_zero: bool, len: usize| {
+            let start = seen;
+            seen += len;
+            if start < 8 {
+                let take = (8 - start).min(len);
+                if !is_zero {
+                    lo_bytes[start..start + take].copy_from_slice(&data[..take]);
+                }
+                if high_all_zero && !is_zero && len > take {
+                    high_all_zero = data[take..].iter().rev().all(|&x| x == 0);
+                }
+            } else if high_all_zero && !is_zero {
+                high_all_zero = data.iter().rev().all(|&x| x == 0);
+            }
+        };
+
         if limb_bytes == 0 {
-            return Ok(());
+            return Ok((0, true));
         }
         if limb_bytes < MPZ_SMALL_RAW_THRESHOLD {
             let mode = take_u8(src, pos, "mpz.small_mode")?;
@@ -785,48 +1178,151 @@ impl MpzDecoder {
                 return Err(Error::CorruptData("small adaptive mpz must use raw mode"));
             }
             let raw = take_slice(src, pos, limb_bytes, "mpz.small_raw")?;
-            out.extend_from_slice(raw);
-            return Ok(());
+            observe(raw, false, raw.len());
+            emit(LimbsChunk::Bytes(raw))?;
+            return Ok((u64::from_le_bytes(lo_bytes), high_all_zero));
         }
 
+        let n_chunks = limb_bytes.div_ceil(MPZ_ADAPTIVE_CHUNK_BYTES);
+        if self.threads <= 1 || n_chunks < 2 {
+            let mut remaining = limb_bytes;
+            while remaining > 0 {
+                let chunk_len = remaining.min(MPZ_ADAPTIVE_CHUNK_BYTES);
+                let spec = parse_chunk_spec(src, pos, chunk_len)?;
+                match spec.kind {
+                    ChunkKind::Raw(raw) => {
+                        observe(raw, false, raw.len());
+                        emit(LimbsChunk::Bytes(raw))?;
+                    }
+                    ChunkKind::AllZero => {
+                        observe(&[], true, chunk_len);
+                        emit(LimbsChunk::Zeros(chunk_len))?;
+                    }
+                    _ => {
+                        self.chunk_buf.resize(chunk_len, 0);
+                        decode_chunk_into(
+                            &spec,
+                            &mut self.dec,
+                            &mut self.scratch,
+                            &mut self.chunk_buf[..chunk_len],
+                        )?;
+                        observe(&self.chunk_buf[..chunk_len], false, chunk_len);
+                        emit(LimbsChunk::Bytes(&self.chunk_buf[..chunk_len]))?;
+                    }
+                }
+                remaining -= chunk_len;
+            }
+            return Ok((u64::from_le_bytes(lo_bytes), high_all_zero));
+        }
+
+        // Pre-parse all chunk specs upfront (O(n_chunks), <0.05 ms for 1 GiB) to fail fast on corrupt headers.
+        let mut specs = Vec::with_capacity(n_chunks);
         let mut remaining = limb_bytes;
         while remaining > 0 {
             let chunk_len = remaining.min(MPZ_ADAPTIVE_CHUNK_BYTES);
-            let mode = take_u8(src, pos, "mpz.chunk_mode")?;
-            match mode {
-                MODE_RAW => {
-                    let raw = take_slice(src, pos, chunk_len, "mpz.chunk_raw")?;
-                    out.extend_from_slice(raw);
-                }
-                MODE_ALL_ZERO => {
-                    out.resize(out.len() + chunk_len, 0);
-                }
-                MODE_BACKEND_PLAIN => {
-                    let clen = usize::try_from(get_uleb(src, pos)?)
-                        .map_err(|_| Error::CorruptData("mpz chunk comp_len overflow"))?;
-                    let comp = take_slice(src, pos, clen, "mpz.chunk_plain")?;
-                    self.dec.decompress_exact_append(comp, chunk_len, out)?;
-                }
-                MODE_BACKEND_BITPLANE | MODE_BACKEND_GRAY_BITPLANE => {
-                    let width = take_u8(src, pos, "mpz.bitplane_width")? as usize;
-                    if !(MIN_BITPLANE_WIDTH..=MAX_BITPLANE_WIDTH).contains(&width) {
-                        return Err(Error::CorruptData("invalid mpz bit-plane width"));
-                    }
-                    let clen = usize::try_from(get_uleb(src, pos)?)
-                        .map_err(|_| Error::CorruptData("mpz bitplane comp_len overflow"))?;
-                    let comp = take_slice(src, pos, clen, "mpz.chunk_bitplane")?;
-                    self.scratch.clear();
-                    self.dec
-                        .decompress_exact_append(comp, chunk_len, &mut self.scratch)?;
-                    if mode == MODE_BACKEND_GRAY_BITPLANE {
-                        gray_xor_planes_inverse(&mut self.scratch, width);
-                    }
-                    bitplane_inverse_append(&self.scratch, width, out);
-                }
-                _ => return Err(Error::CorruptData("unknown mpz adaptive chunk mode")),
-            }
+            specs.push(parse_chunk_spec(src, pos, chunk_len)?);
             remaining -= chunk_len;
         }
+
+        // Double-buffered wave pipeline reusing persistent `workers` (ZSTD_DCtx + 512 KiB scratch)
+        // and `wave_cur`/`wave_prev` across all MPZ objects in the segment (zero repeated mmap!).
+        let wave_chunks = (self.threads * 4).clamp(8, 32);
+        let max_nw = self.threads.min(n_chunks);
+        while self.workers.len() < max_nw {
+            self.workers
+                .push((CodecDecoder::new(self.backend)?, Vec::new()));
+        }
+        let mut cur_buf = std::mem::take(&mut self.wave_cur);
+        let mut prev_buf = std::mem::take(&mut self.wave_prev);
+        let mut prev_len = 0usize;
+        let mut ci = 0usize;
+
+        let res = (|| -> Result<()> {
+            while ci < specs.len() {
+                let wave_len = (specs.len() - ci).min(wave_chunks);
+                let wave_specs = &specs[ci..ci + wave_len];
+                let wave_bytes: usize = wave_specs.iter().map(|s| s.len).sum();
+                cur_buf.resize(wave_bytes, 0);
+
+                // Split `cur_buf` into exact disjoint chunk slices for lock-free work stealing.
+                let mut slice_slots: Vec<Mutex<Option<&mut [u8]>>> = Vec::with_capacity(wave_len);
+                let mut rem_buf: &mut [u8] = &mut cur_buf[..wave_bytes];
+                for s in wave_specs {
+                    let (head, tail) = rem_buf.split_at_mut(s.len);
+                    slice_slots.push(Mutex::new(Some(head)));
+                    rem_buf = tail;
+                }
+
+                let nw = self.threads.min(wave_len);
+                let next = AtomicUsize::new(0);
+                let first_err: Mutex<Option<Error>> = Mutex::new(None);
+                let mut emit_res: Result<()> = Ok(());
+
+                std::thread::scope(|sc| {
+                    let next_ref = &next;
+                    let first_err_ref = &first_err;
+                    let slots_ref = &slice_slots;
+                    for (dec, scratch) in &mut self.workers[..nw] {
+                        sc.spawn(move || loop {
+                            if first_err_ref.lock().unwrap().is_some() {
+                                break;
+                            }
+                            let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if i >= wave_len {
+                                break;
+                            }
+                            let dst = slots_ref[i].lock().unwrap().take().unwrap();
+                            if let Err(e) = decode_chunk_into(&wave_specs[i], dec, scratch, dst) {
+                                let mut fe = first_err_ref.lock().unwrap();
+                                if fe.is_none() {
+                                    *fe = Some(e);
+                                }
+                                break;
+                            }
+                        });
+                    }
+                    // Concurrently flush previous wave on main thread (SHA-256 + BufWriter I/O).
+                    if prev_len > 0 {
+                        observe(&prev_buf[..prev_len], false, prev_len);
+                        emit_res = emit(LimbsChunk::Bytes(&prev_buf[..prev_len]));
+                    }
+                });
+                emit_res?;
+                if let Some(e) = first_err.into_inner().unwrap() {
+                    return Err(e);
+                }
+                std::mem::swap(&mut cur_buf, &mut prev_buf);
+                prev_len = wave_bytes;
+                ci += wave_len;
+            }
+            if prev_len > 0 {
+                observe(&prev_buf[..prev_len], false, prev_len);
+                emit(LimbsChunk::Bytes(&prev_buf[..prev_len]))?;
+            }
+            Ok(())
+        })();
+        self.wave_cur = cur_buf;
+        self.wave_prev = prev_buf;
+        res?;
+        Ok((u64::from_le_bytes(lo_bytes), high_all_zero))
+    }
+
+    /// Decode one adaptive `TAG_MPZ`'s limbs (`limb_bytes` bytes) from `src[*pos..]`
+    /// directly into `out`.
+    pub fn decode_limbs_into(
+        &mut self,
+        src: &[u8],
+        pos: &mut usize,
+        limb_bytes: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.decode_limbs_streaming(src, pos, limb_bytes, |chunk| {
+            match chunk {
+                LimbsChunk::Bytes(b) => out.extend_from_slice(b),
+                LimbsChunk::Zeros(n) => out.resize(out.len() + n, 0),
+            }
+            Ok(())
+        })?;
         Ok(())
     }
 }
@@ -874,7 +1370,7 @@ mod tests {
         // 1. Unsigned 26-bit Kronecker (16 payload bits + 10 guard 0-bits)
         let width = 26usize;
         let n_words = (256 * 1024 * 8) / width;
-        let mut limbs = vec![0u8; ((n_words * width + 7) / 8 + 7) & !7];
+        let mut limbs = vec![0u8; ((n_words * width).div_ceil(8) + 7) & !7];
         let mut rng = 0x1234_5678_9abc_def0u64;
         for i in 0..n_words {
             rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -904,7 +1400,7 @@ mod tests {
         //    correlated rather than 100% identical -> Gray-XOR strictly beats plain BitPlane!)
         let swidth = 24usize;
         let sn = (256 * 1024 * 8) / swidth;
-        let mut slimbs = vec![0u8; ((sn * swidth + 7) / 8 + 7) & !7];
+        let mut slimbs = vec![0u8; ((sn * swidth).div_ceil(8) + 7) & !7];
         for i in 0..sn {
             rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             let bits_used = 10 + ((rng >> 44) % 9) as usize; // 10..=18 bits of magnitude
@@ -970,5 +1466,101 @@ mod tests {
         dec.decode_limbs_into(&s_r, &mut pos, rand.len(), &mut out_r).unwrap();
         assert_eq!(pos, s_r.len());
         assert_eq!(out_r, rand);
+    }
+
+    #[test]
+    fn sel_gray_and_parallel_wave_encode_decode_bit_exact() {
+        // 1. Selective Gray-XOR involution across widths & alternating masks.
+        let mut rng = 0x9988_7766_5544_3322u64;
+        let mut next_b = || -> u8 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (rng >> 56) as u8
+        };
+        let mut fwd = Vec::new();
+        let mut inv = Vec::new();
+        for width in [2, 8, 9, 24, 30, 64, 96, 128] {
+            let src: Vec<u8> = (0..width * 73 + 3).map(|_| next_b()).collect();
+            let mlen = sel_gray_mask_bytes(width);
+            let mut mask = vec![0xAAu8; mlen];
+            let rem = (width - 1) & 7;
+            if rem != 0 {
+                mask[mlen - 1] &= (1u8 << rem) - 1;
+            }
+            bitplane_forward(&src, width, &mut fwd);
+            sel_gray_xor_planes_forward(&mut fwd, width, &mask);
+            sel_gray_xor_planes_inverse(&mut fwd, width, &mask);
+            inv.clear();
+            bitplane_inverse_append(&fwd, width, &mut inv);
+            assert_eq!(inv, src, "sel_gray mismatch for width={width}");
+        }
+
+        // 2. Multi-chunk (>2.5 MiB) mixed workload: 1-thread and 4-thread encode must produce
+        //    identical wire bytes, and 1-thread / 4-thread streaming decode must be bit-exact!
+        let mut big = Vec::with_capacity(5 * MPZ_ADAPTIVE_CHUNK_BYTES + 12344);
+        // Chunk 0: all zero
+        big.resize(MPZ_ADAPTIVE_CHUNK_BYTES, 0);
+        // Chunk 1: unsigned 26-bit Kronecker
+        let c1_start = big.len();
+        big.resize(c1_start + MPZ_ADAPTIVE_CHUNK_BYTES, 0);
+        for i in 0..(MPZ_ADAPTIVE_CHUNK_BYTES * 8 / 26) {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            deposit_bits_u64(&mut big[c1_start..], i * 26, 26, (rng >> 48) & 0xffff);
+        }
+        // Chunk 2: signed 24-bit polynomial (triggers Gray/SelGray)
+        let c2_start = big.len();
+        big.resize(c2_start + MPZ_ADAPTIVE_CHUNK_BYTES, 0);
+        for i in 0..(MPZ_ADAPTIVE_CHUNK_BYTES * 8 / 24) {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let mag = (rng >> 50) & 0x3fff;
+            let neg = (rng >> 49) & 1 != 0;
+            let v = if neg { ((1u64 << 24) - mag - 1) & 0xff_ffff } else { mag };
+            deposit_bits_u64(&mut big[c2_start..], i * 24, 24, v);
+        }
+        // Chunk 3: incompressible random (triggers RAW)
+        for _ in 0..MPZ_ADAPTIVE_CHUNK_BYTES {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            big.push(rng as u8);
+        }
+        // Chunk 4 + partial tail: repeating pattern (triggers PLAIN)
+        for i in 0..(MPZ_ADAPTIVE_CHUNK_BYTES + 12344) {
+            big.push(((i * 7) & 0x3f) as u8);
+        }
+
+        let meta8 = [0u8; 8];
+        let mut enc1 = MpzEncoder::new_with_opts(Backend::Zstd, 4, true, 1).unwrap();
+        let mut enc4 = MpzEncoder::new_with_opts(Backend::Zstd, 4, true, 4).unwrap();
+        let mut out1 = Vec::new();
+        let mut out4 = Vec::new();
+        enc1.encode_mpz(&mut out1, &meta8, &big).unwrap();
+        enc4.encode_mpz(&mut out4, &meta8, &big).unwrap();
+        assert_eq!(out1, out4, "parallel MPZ encode diverged from single-threaded encode");
+
+        for nt in [1, 4] {
+            let mut dec = MpzDecoder::new_with_threads(Backend::Zstd, nt).unwrap();
+            let mut pos = 8;
+            let mut restored = Vec::with_capacity(big.len());
+            let (lo8, hi_zero) = dec
+                .decode_limbs_streaming(&out4, &mut pos, big.len(), |chunk| {
+                    match chunk {
+                        LimbsChunk::Bytes(b) => restored.extend_from_slice(b),
+                        LimbsChunk::Zeros(n) => restored.resize(restored.len() + n, 0),
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(pos, out4.len());
+            assert_eq!(restored, big);
+            assert_eq!(lo8, 0);
+            assert!(!hi_zero);
+        }
+
+        // 3. Reject non-zero reserved high bits in MODE_BACKEND_SEL_GRAY_BITPLANE mask.
+        let bad = [MODE_BACKEND_SEL_GRAY_BITPLANE, 10, 0x00, 0x80, 0x00]; // width=10 -> 9 bits -> bit 15 reserved!
+        let mut dec = MpzDecoder::new(Backend::Zstd).unwrap();
+        let mut pos = 0;
+        let mut sink = Vec::new();
+        assert!(dec.decode_limbs_into(&bad, &mut pos, 8192, &mut sink).is_err());
     }
 }

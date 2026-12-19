@@ -1,5 +1,6 @@
 use oleanz::{
-    compress_segments, decompress_segments, inspect, verify, ArchiveMode, Backend, CompressOptions,
+    compress_segments, decompress_segments, decompress_segments_to_writers, inspect,
+    inspect_header, verify, verify_with_opts, ArchiveMode, Backend, CompressOptions,
     DecompressOptions, Error, SegmentInput, SegmentKind, TransformMode, MAGIC,
 };
 use std::fs;
@@ -130,10 +131,10 @@ fn make_synthetic_olean(base_addr: u64, gmp: bool) -> (Vec<u8>, u64) {
 }
 
 #[test]
-fn roundtrip_synthetic_s11_and_s4_and_raw_backend() {
+fn roundtrip_synthetic_s12_s11_s4_and_raw_backend() {
     for gmp in [true, false] {
         let (raw, _) = make_synthetic_olean(0x1_0000_0000, gmp);
-        for mode in [TransformMode::S11, TransformMode::S4] {
+        for mode in [TransformMode::S12, TransformMode::S11, TransformMode::S4] {
             for backend in [Backend::Zstd, Backend::None] {
                 let arch = compress_segments(
                     &[SegmentInput {
@@ -145,6 +146,7 @@ fn roundtrip_synthetic_s11_and_s4_and_raw_backend() {
                         mode,
                         backend,
                         level: 4,
+                        threads: 1,
                     },
                 )
                 .unwrap();
@@ -196,20 +198,28 @@ fn roundtrip_exceptions_nonstandard_headers_padding_non_utf8_mpz() {
     padded.resize(sa_off + 24 + 20_000, 0);
     let _ = big;
 
-    let arch = compress_segments(
-        &[SegmentInput {
-            kind: SegmentKind::Olean,
-            data: &padded,
-        }],
-        &[],
-        CompressOptions::default(),
-    )
-    .unwrap();
-    let info = inspect(&arch).unwrap();
-    assert_eq!(info.mode, ArchiveMode::S11);
-    assert!(info.has_exceptions, "expected exception stream to activate");
-    let dec = decompress_segments(&arch, &[], DecompressOptions::default()).unwrap();
-    assert_eq!(dec[0].data, padded);
+    for (mode, expected_amode) in [
+        (TransformMode::S12, ArchiveMode::S12),
+        (TransformMode::S11, ArchiveMode::S11),
+    ] {
+        let arch = compress_segments(
+            &[SegmentInput {
+                kind: SegmentKind::Olean,
+                data: &padded,
+            }],
+            &[],
+            CompressOptions {
+                mode,
+                ..CompressOptions::default()
+            },
+        )
+        .unwrap();
+        let info = inspect(&arch).unwrap();
+        assert_eq!(info.mode, expected_amode);
+        assert!(info.has_exceptions, "expected exception stream to activate");
+        let dec = decompress_segments(&arch, &[], DecompressOptions::default()).unwrap();
+        assert_eq!(dec[0].data, padded);
+    }
 }
 
 #[test]
@@ -252,7 +262,7 @@ fn roundtrip_ref_context_and_external_pointer_dedup() {
     .unwrap();
     let info = inspect(&with_ref).unwrap();
     assert_eq!(info.refs.len(), 1);
-    assert_eq!(info.mode, ArchiveMode::S11);
+    assert_eq!(info.mode, ArchiveMode::S12);
 
     // Missing ref fails
     assert!(decompress_segments(&with_ref, &[], DecompressOptions::default()).is_err());
@@ -376,6 +386,7 @@ fn reject_corrupt_truncated_bitflip_and_oversized_archives() {
             DecompressOptions {
                 max_expanded_bytes: 1024,
                 verify_checksum: true,
+                threads: 1,
             }
         ),
         Err(Error::SizeLimitExceeded { .. })
@@ -659,7 +670,7 @@ fn roundtrip_adaptive_mpz_kronecker_zero_raw_and_corrupt_guards() {
     b[root_off..root_off + 8].copy_from_slice(&root.to_le_bytes());
 
     let plain_z4 = zstd::bulk::compress(&b, 4).unwrap();
-    for mode in [TransformMode::S11, TransformMode::S4] {
+    for mode in [TransformMode::S12, TransformMode::S11, TransformMode::S4] {
         let arch = compress_segments(
             &[SegmentInput {
                 kind: SegmentKind::Olean,
@@ -670,16 +681,17 @@ fn roundtrip_adaptive_mpz_kronecker_zero_raw_and_corrupt_guards() {
                 mode,
                 backend: Backend::Zstd,
                 level: 4,
+                threads: 4,
             },
         )
         .unwrap();
         let info = inspect(&arch).unwrap();
         assert_eq!(
             info.mode,
-            if mode == TransformMode::S11 {
-                ArchiveMode::S11
-            } else {
-                ArchiveMode::S4
+            match mode {
+                TransformMode::S12 => ArchiveMode::S12,
+                TransformMode::S11 => ArchiveMode::S11,
+                TransformMode::S4 => ArchiveMode::S4,
             }
         );
         assert!(info.mpz_adaptive, "expected adaptive MPZ codec to activate");
@@ -690,18 +702,50 @@ fn roundtrip_adaptive_mpz_kronecker_zero_raw_and_corrupt_guards() {
             arch.len(),
             plain_z4.len()
         );
-        let dec = decompress_segments(&arch, &[], DecompressOptions::default()).unwrap();
+        let dec = decompress_segments(
+            &arch,
+            &[],
+            DecompressOptions {
+                threads: 4,
+                ..DecompressOptions::default()
+            },
+        )
+        .unwrap();
         assert_eq!(dec[0].data, b);
 
-        // Corrupt the first chunk mode byte inside stream 22 -> must return Err cleanly.
+        // Verify streaming writer decode & streaming verify match bit-exact.
+        let mut streamed = Vec::new();
+        let segs = decompress_segments_to_writers(
+            &arch,
+            &[],
+            DecompressOptions {
+                threads: 4,
+                ..DecompressOptions::default()
+            },
+            vec![&mut streamed],
+        )
+        .unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(streamed, b);
+        verify_with_opts(
+            &arch,
+            &[],
+            DecompressOptions {
+                threads: 4,
+                ..DecompressOptions::default()
+            },
+        )
+        .unwrap();
+
+        // Corrupt the final byte -> must return Err cleanly.
         let mut bad = arch.clone();
-        // Locate stream 22 payload near end of archive and flip a mode byte in the final MPZ header.
         let last_idx = bad.len() - 1;
         bad[last_idx] ^= 0xff;
         assert!(decompress_segments(&bad, &[], DecompressOptions::default()).is_err());
     }
 
-    // Verify normal small-MPZ AST .olean stays v0.1.0-compatible (mpz_adaptive == false).
+    // Verify normal small-MPZ AST .olean stays non-adaptive (mpz_adaptive == false),
+    // and --mode s11 stays OLNZ v1 S11 compatible.
     let (small_ast, _) = make_synthetic_olean(0x80_0000_0000, true);
     let mut padded_ast = small_ast;
     let sa_off = padded_ast.len();
@@ -715,7 +759,10 @@ fn roundtrip_adaptive_mpz_kronecker_zero_raw_and_corrupt_guards() {
             data: &padded_ast,
         }],
         &[],
-        CompressOptions::default(),
+        CompressOptions {
+            mode: TransformMode::S11,
+            ..CompressOptions::default()
+        },
     )
     .unwrap();
     let ast_info = inspect(&arch_ast).unwrap();
@@ -723,23 +770,172 @@ fn roundtrip_adaptive_mpz_kronecker_zero_raw_and_corrupt_guards() {
     assert!(!ast_info.mpz_adaptive, "normal AST .olean must stay OLNZ v1 compatible");
 }
 
+#[test]
+fn s12_curried_spine_varint_split_beats_s11_and_parallel_is_deterministic() {
+    // Construct a synthetic curried Expr.app DAG with 120 distinct polymorphic heads and
+    // repeated (head, arg_pos) type/instance arguments plus >300 non-hot shared args
+    // so S12's spine predictor, fixed 1B MRU, and varint-split all exercise heavily!
+    let base_addr = 0x90_0000_0000u64;
+    let mut b = Vec::new();
+    b.extend_from_slice(b"olean");
+    b.push(2);
+    b.push(1);
+    b.extend_from_slice(&[0u8; 33]);
+    b.extend_from_slice(&[b'd'; 40]);
+    b.extend_from_slice(&base_addr.to_le_bytes());
+    let root_off = b.len();
+    b.extend_from_slice(&0u64.to_le_bytes());
+
+    let mut heads = Vec::new();
+    let mut args = Vec::new();
+    for k in 0..400u64 {
+        let addr = base_addr + b.len() as u64;
+        let s = format!("Ident_{k:04}");
+        b.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 249]);
+        b.extend_from_slice(&((s.len() + 1) as u64).to_le_bytes());
+        b.extend_from_slice(&((s.len() + 1) as u64).to_le_bytes());
+        b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+        b.push(0);
+        while b.len() & 7 != 0 {
+            b.push(0);
+        }
+        if k < 120 {
+            heads.push(addr);
+        } else {
+            args.push(addr);
+        }
+    }
+
+    // Build 4,000 curried 3-argument applications: (((head_h arg_a) arg_b) arg_c)
+    // with pseudo-random head selection (non-periodic, like real Lean proof terms!)
+    // where arg_a, arg_b depend on head_h (like Lean type + typeclass instance!)
+    let mut app_roots = Vec::new();
+    let mut rng = 0x1234_5678_9abc_def0u64;
+    for i in 0..4000usize {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let h = ((rng >> 32) as usize) % heads.len();
+        let a0 = args[(h * 2) % args.len()];
+        let a1 = args[(h * 2 + 1) % args.len()];
+        let a2 = args[(h * 2 + (((rng >> 16) as usize) % 3)) % args.len()];
+
+        let p1 = base_addr + b.len() as u64;
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&32u16.to_le_bytes());
+        b.push(2);
+        b.push(5);
+        b.extend_from_slice(&heads[h].to_le_bytes());
+        b.extend_from_slice(&a0.to_le_bytes());
+        b.extend_from_slice(&(i as u64).to_le_bytes());
+
+        let p2 = base_addr + b.len() as u64;
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&32u16.to_le_bytes());
+        b.push(2);
+        b.push(5);
+        b.extend_from_slice(&p1.to_le_bytes());
+        b.extend_from_slice(&a1.to_le_bytes());
+        b.extend_from_slice(&((i as u64) ^ 0x55aa).to_le_bytes());
+
+        let p3 = base_addr + b.len() as u64;
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&32u16.to_le_bytes());
+        b.push(2);
+        b.push(5);
+        b.extend_from_slice(&p2.to_le_bytes());
+        b.extend_from_slice(&a2.to_le_bytes());
+        b.extend_from_slice(&((i as u64) ^ 0xaa55).to_le_bytes());
+        app_roots.push(p3);
+    }
+
+    let root = base_addr + b.len() as u64;
+    b.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 246]);
+    b.extend_from_slice(&(app_roots.len() as u64).to_le_bytes());
+    b.extend_from_slice(&(app_roots.len() as u64).to_le_bytes());
+    for r in &app_roots {
+        b.extend_from_slice(&r.to_le_bytes());
+    }
+    b[root_off..root_off + 8].copy_from_slice(&root.to_le_bytes());
+
+    let seg = [SegmentInput {
+        kind: SegmentKind::Olean,
+        data: &b,
+    }];
+    let arch_s11 = compress_segments(
+        &seg,
+        &[],
+        CompressOptions {
+            mode: TransformMode::S11,
+            backend: Backend::Zstd,
+            level: 4,
+            threads: 1,
+        },
+    )
+    .unwrap();
+    let arch_s12_1t = compress_segments(
+        &seg,
+        &[],
+        CompressOptions {
+            mode: TransformMode::S12,
+            backend: Backend::Zstd,
+            level: 4,
+            threads: 1,
+        },
+    )
+    .unwrap();
+    let arch_s12_4t = compress_segments(
+        &seg,
+        &[],
+        CompressOptions {
+            mode: TransformMode::S12,
+            backend: Backend::Zstd,
+            level: 4,
+            threads: 4,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(arch_s12_1t, arch_s12_4t, "parallel S12 must be byte-identical to 1t S12");
+    assert!(
+        arch_s12_1t.len() < arch_s11.len(),
+        "expected S12 ({}) < S11 ({}) on curried Expr.app DAG",
+        arch_s12_1t.len(),
+        arch_s11.len()
+    );
+    let hdr = inspect_header(&arch_s12_1t, 64 * 1024 * 1024).unwrap();
+    assert_eq!(hdr.mode, ArchiveMode::S12);
+    let dec = decompress_segments(
+        &arch_s12_1t,
+        &[],
+        DecompressOptions {
+            threads: 4,
+            ..DecompressOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(dec[0].data, b);
+}
+
 #[cfg(feature = "xz")]
 #[test]
 fn roundtrip_xz_backend() {
     let (raw, _) = make_synthetic_olean(0x5_0000_0000, true);
-    let arch = compress_segments(
-        &[SegmentInput {
-            kind: SegmentKind::Olean,
-            data: &raw,
-        }],
-        &[],
-        CompressOptions {
-            mode: TransformMode::S11,
-            backend: Backend::Xz,
-            level: 6,
-        },
-    )
-    .unwrap();
-    let dec = decompress_segments(&arch, &[], DecompressOptions::default()).unwrap();
-    assert_eq!(dec[0].data, raw);
+    for mode in [TransformMode::S12, TransformMode::S11] {
+        let arch = compress_segments(
+            &[SegmentInput {
+                kind: SegmentKind::Olean,
+                data: &raw,
+            }],
+            &[],
+            CompressOptions {
+                mode,
+                backend: Backend::Xz,
+                level: 6,
+                threads: 1,
+            },
+        )
+        .unwrap();
+        let dec = decompress_segments(&arch, &[], DecompressOptions::default()).unwrap();
+        assert_eq!(dec[0].data, raw);
+    }
 }

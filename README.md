@@ -14,11 +14,20 @@ General-purpose compressors (`zstd`, `xz`) achieve ~3–4× on Lean 4 `.olean` f
 `oleanz` applies a reversible, columnar transform before entropy/LZ compression:
 1. **Speculative bottom-up hash/`Data` reconstruction**: Recomputes `Name`/`Level`/`Expr` hashes across `.olean → .server → .private` in a unified object-ID space, guarded by a 1-bit verification flag (99.99%+ hit rate; mismatches fall back verbatim, so opaque environment extensions remain 100% exact).
 2. **DFS post-order stack elision**: Matches Lean's `object_compactor` left-to-right DFS traversal by scanning children right-to-left against an implicit unreferenced-node stack, removing 36–48% of pointers (and large sibling-subtree skip distances).
-3. **Shared-only ID compaction + split pointer streams**: Only the ~14–18% of objects referenced off-stack enter the shared-ID table. Pointers are split by structural role (`app_fn`, `app_arg`, `bind_*`, `const`, `name`, `arr`, `main`), encoded with a 2-tier delta-sorted top-4096 hot table, optional per-role MRU-64 (`s11`, delta on miss) vs pure absolute IDs (`s4`), and a prefix-varint with inline small scalars.
-4. **Per-stream compression**: Each of the 26 columnar streams is compressed independently (with a `raw_stream_mask` bitmask so tiny/incompressible streams remain raw).
-5. **External pointer dedup & `--ref` context**: Standalone `.olean.private` files deduplicate external pointers into a sorted delta table; passing `--ref Foo.olean --ref Foo.olean.server` restores full cross-segment hash prediction while keeping each archive separate.
-6. **Adaptive bounded-memory `mpz` codec (`v0.2.0`, `FLAG_MPZ_ADAPTIVE`)**: Computational Lean proofs with huge `Nat` (`TAG_MPZ`) payloads (Kronecker-packed polynomials, fixed-bit-width tables, sparse bit-banks, or high-entropy arithmetic products) are encoded in 512 KiB chunks directly from the input slice (no whole-file `mpz` copy, sparse address index for giant segments, streaming file output). Each chunk selects between `AllZero`, cache-tiled zero-expansion `BitPlane(B)` / signed `GrayBitPlane(B)` (detecting non-byte-aligned 12–128 bit widths via bit-slot and adjacent-bit-XOR entropy), high-entropy zero-copy `Raw` passthrough, or plain backend compression. Normal AST `.olean` files without large `mpz` payloads keep `FLAG_MPZ_ADAPTIVE = 0` and remain 100% readable by `v0.1.0`.
-7. **Hardened bit-exact safety**: Zero-overhead exception escape stream (`exc_bits`/`exc_bytes`, empty unless triggered) preserves any non-standard `m_rc`, `cs_sz`, `other`, `str_len`, non-NUL/non-UTF-8 string, `mpz.d`, or non-zero padding. Unsupported versions (e.g. future `.olean` v3), unaligned files, or non-shrinking inputs automatically fall back to raw compressed frames. Decoding enforces strict bounds, header SHA-256 tag (4B), per-segment SHA-256, and a configurable `--max-size` limit (default 16 GiB).
+3. **Shared-only ID compaction + split pointer streams**: Only the ~14–18% of objects referenced off-stack enter the shared-ID table. Pointers are split by structural role (`app_fn`, `app_arg`, `bind_*`, `const`, `name`, `arr`, `main`), encoded with a 2-tier delta-sorted top-4096 hot table, per-role MRU-64 (`s12`/`s11`, delta on miss) vs pure absolute IDs (`s4`), and a prefix-varint with inline small scalars.
+4. **`s12` next-gen AST transform (`v0.3.0` default)**:
+   - Places `MRU-64` directly in the 1-byte code range right after `t0` (`t0 → MRU-64 → t1 → miss`).
+   - Adds a zero-metadata **curried application spine predictor** `(spine_head, arg_pos) → last-4 args` on `ptr_app_arg` using a bounded direct-mapped cache (`6 KiB–1.5 MiB`).
+   - Splits prefix-varints into pure 1-byte `lead` streams + 3 continuation `tail` streams (`ptr_app_fn_tail`, `ptr_app_arg_tail`, `ptr_other_tail`, 29 streams total) so LZ77/FSE model structural skeletons cleanly.
+   - Applies an asymmetric `zstd:9` boost to compact non-`mpz` AST streams at default level (`4..=8`) with zero decode penalty, while keeping large `mpz` chunks at `level` (`4`).
+   - Legacy `--mode s11` and `--mode s4` remain 100% wire-compatible with `v0.1.0`/`v0.2.0`.
+5. **Per-stream compression**: Each of the 29 (`s12`) or 26 (`s11`/`s4`) columnar streams is compressed independently (with a `raw_stream_mask` bitmask so tiny/incompressible streams remain raw).
+6. **External pointer dedup & `--ref` context**: Standalone `.olean.private` files deduplicate external pointers into a sorted delta table; passing `--ref Foo.olean --ref Foo.olean.server` restores full cross-segment hash prediction while keeping each archive separate.
+7. **Adaptive bounded-memory `mpz` codec (`FLAG_MPZ_ADAPTIVE`)**: Computational Lean proofs with huge `Nat` (`TAG_MPZ`) payloads (Kronecker-packed polynomials, fixed-bit-width tables, sparse bit-banks, or high-entropy arithmetic products) are encoded in 512 KiB chunks directly from the input slice (no whole-file `mpz` copy, sparse address index for giant segments, streaming file output). Each chunk selects between `AllZero`, cache-tiled zero-expansion `BitPlane(B)`, signed `GrayBitPlane(B)`, full-chunk selective per-plane `SelGrayBitPlane(B)` (`v0.3.0` `s12`), high-entropy zero-copy `Raw` passthrough, or plain backend compression. Normal AST `.olean` files without large `mpz` payloads keep `FLAG_MPZ_ADAPTIVE = 0`.
+8. **Intra-file parallelism, pass fusion & streaming low-RAM decode (`v0.3.0`)**:
+   - Single-file `compress`, `decompress`, `verify`, and `bench` parallelize across `512 KiB` `mpz` chunks (reusing persistent worker ZSTD contexts across all `mpz` objects), multi-stream `zstd` encode/decode, and overlapped `SHA-256` + transform (directory batch mode keeps `threads=1` per file to avoid oversubscription).
+   - Fused single-pass `scan + DFS stack + ref-count` eliminates Pass 1b on AST segments; read-only Unix `mmap` (`>= 1 MiB`) and append-only `SegmentSink` streaming decode/verify cut `927 MiB` decompress/verify peak RSS by **65%–92%** (to `~8–32 MiB` anonymous heap).
+9. **Hardened bit-exact safety**: Zero-overhead exception escape stream (`exc_bits`/`exc_bytes`, empty unless triggered) preserves any non-standard `m_rc`, `cs_sz`, `other`, `str_len`, non-NUL/non-UTF-8 string, `mpz.d`, or non-zero padding. Unsupported versions (e.g. future `.olean` v3), unaligned files, or non-shrinking inputs automatically fall back to raw compressed frames. Decoding enforces strict bounds, header SHA-256 tag (4B), per-segment SHA-256, and a configurable `--max-size` limit (default 16 GiB).
 
 ## Build
 
@@ -55,9 +64,10 @@ oleanz decompress Lemmas.private.oleanz --ref Lemmas.olean --ref Lemmas.olean.se
 oleanz compress lib/lean -o compressed_lib -j 12
 oleanz decompress compressed_lib -o restored_lib -j 12
 
-# Simpler mode without MRU (--fast / --mode s4) or higher zstd/xz level
+# Compatibility mode for v0.1/v0.2 decoders (--mode s11), simpler mode (--fast / --mode s4), or higher level
+oleanz compress Lemmas.olean --mode s11
 oleanz compress Lemmas.olean --fast -l 4
-oleanz compress Lemmas.olean -l 12
+oleanz compress Lemmas.olean -l 12 -j 8
 oleanz compress Lemmas.olean --backend xz -l 6   # requires --features xz
 
 # Inspect metadata / stream breakdown, verify checksums, or benchmark with round-trip check
@@ -111,10 +121,25 @@ Tested on **944 real production Goldbach CI `.olean` files (`145,779 MiB` / `142
 | `Sources112` (24b/96b `mpz`) | `59.1 MiB` | `6.2 MiB` (`0.2s`) | `5.6 MiB` / `0.3s` / `134 MiB` | **`4.1 MiB` (`-34.1%`) / `0.5s` / `71 MiB` (`-47%` RSS)** |
 | `Mathlib/Algebra/Group` (163 mods / 489 3-part) | `79.6 MiB` | `24.3 MiB` (`3.27×`) | — | **`4.48 MiB` (`17.76×`, `5.43×` smaller than `zstd -4`)** |
 
+### `v0.3.0` (`s12` + Intra-File Parallelism + Streaming Decode) vs `v0.2.0` vs `zstd -4`
+
+Measured on x86_64 with SHA-NI (100% SHA-256 bit-exact, bidirectional `v0.2.0 ↔ v0.3.0` verified):
+
+| Target | Raw | Raw `zstd -4` (1t) | `v0.2.0 s11` (1t) | **`v0.3.0 s12` (`-j 8`)** |
+|---|---:|---|---|---|
+| Giant AST `.olean` | `144.26 MiB` | `48.36 MiB` (`2.98×`) | `6.78 MiB` (`21.27×`, `91 MB/s`) | **`6.04 MiB` (`23.87×`, `-10.9%` vs v0.2, `8.01×` smaller than `z4`, `116 MB/s`)** |
+| Medium AST `.olean` | `34.78 MiB` | `11.54 MiB` (`3.02×`) | `1.68 MiB` (`20.71×`, `103 MB/s`) | **`1.49 MiB` (`23.35×`, `-11.3%` vs v0.2, `125 MB/s`)** |
+| `Mathlib/Algebra/Group` (489 files) | `79.59 MiB` | `24.33 MiB` (`3.27×`) | `4.48 MiB` (`17.76×`, `0.29s`) | **`4.27 MiB` (`18.65×`, `-4.7%` vs v0.2, `5.70×` smaller than `z4`, `0.21s`)** |
+| Mixed Kronecker `mpz` (`e155a219`) | `144.85 MiB` | `8.87 MiB` (`0.30s`) | `6.93 MiB` (`0.72s` enc / `156M` dec RSS) | **`6.32 MiB` (`22.91×`, `-8.8%` vs v0.2, `0.19s` enc / `26.8M` dec RSS)** |
+| Giant `mpz` (`2376e55d`) | `710.47 MiB` | `249.12 MiB` (`1.61s`) | `242.15 MiB` (`3.31s` enc / `957M` dec RSS) | **`241.24 MiB` (`0.94s` enc / `0.88s` ver `807 MB/s` / `274M` dec RSS)** |
+| Giant `mpz` (`165d5da0`, 312 MPZs) | `927.65 MiB` | `492.18 MiB` (`3.34s`) | `486.97 MiB` (`4.96s` enc / `1,419M` dec RSS) | **`485.92 MiB` (`1.76s` enc / `1.39s` ver `667 MB/s` / `494M` dec RSS*)** |
+
+*\* On Unix, `Max RSS` includes read-only `mmap` file-backed page cache (`~486 MiB` of the `.oleanz` file on `927 MiB` decode); anonymous heap allocation during streaming decode/verify is `< 32 MiB`.*
+
 ## Archive Format (`OLNZ\x01`)
 
 ```text
-magic[4] = "OLNZ" | version[1] = 1 | mode[1] (0=raw,1=s11,2=s4) | backend[1] (0=none,1=zstd,2=xz) | flags[1]
+magic[4] = "OLNZ" | version[1] = 1 | mode[1] (0=raw,1=s11,2=s4,3=s12) | backend[1] (0=none,1=zstd,2=xz) | flags[1]
   flags: bit 0 = HAS_EXCEPTIONS, bit 1 = PER_STREAM, bit 2 = MPZ_ADAPTIVE (v0.2.0+)
 n_refs: uleb | (orig_len: uleb, sha256[32]) * n_refs
 n_segs: uleb | (kind[1], orig_len: uleb, sha256[32]) * n_segs
@@ -122,8 +147,10 @@ header_sha256_prefix[4]
 payload:
   - mode 0 (raw): comp_len: uleb | bytes[comp_len]
   - mode 1/2:     n_streams[1]=26 | raw_stream_mask[4 LE] | orig_len[26] | comp_len[26] | stream_bytes...
+  - mode 3 (s12): n_streams[1]=29 | raw_stream_mask[4 LE] | orig_len[29] | comp_len[29] | stream_bytes...
     (when MPZ_ADAPTIVE is set, stream 22 is marked raw in raw_stream_mask and self-framed per 512 KiB chunk:
-     0=RAW, 1=ALL_ZERO, 2=BACKEND_PLAIN, 3=BITPLANE(B)+BACKEND, 4=GRAY_BITPLANE(B)+BACKEND)
+     0=RAW, 1=ALL_ZERO, 2=BACKEND_PLAIN, 3=BITPLANE(B)+BACKEND, 4=GRAY_BITPLANE(B)+BACKEND,
+     5=SEL_GRAY_BITPLANE(B, mask)+BACKEND [s12 only])
 ```
 
 Note: If a `--ref` compression falls back to `mode 0` (raw), `n_refs` is written as `0`; decompressing a raw fallback accepts either empty or supplied `--ref` arguments.
@@ -132,4 +159,3 @@ Note: If a `--ref` compression falls back to `mode 0` (raw), `n_refs` is written
 
 - **Standalone `.olean.private` without `--ref`** drops from ~19.7× to ~4.25× because cross-region references into `.olean`/`.server` break bottom-up hash chaining. Always bundle all 3 parts or pass `--ref`.
 - **Lean 4 `.olean` v1** (pre-4.22) header parsing is implemented but has only been tested synthetically; all real-world tests above are `.olean` v2 (Lean 4.29.1 and 4.36.0).
-- **Mathlib / downstream proof corpora** have not yet been benchmarked here (only Lean 4.36.0 `Init`/`Std`/`Lean`/`Lake` and `Bench.olean`).
