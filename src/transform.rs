@@ -17,11 +17,15 @@
 //!    only when a segment contains non-standard `m_rc`, `cs_sz`, `other`, `str_len`,
 //!    non-NUL/non-UTF-8 string, `mpz.d`, or non-zero alignment padding.
 
+use crate::backend::Backend;
 use crate::error::{Error, Result};
 use crate::io_bits::{
     get_pv, get_uleb, put_pv, put_uleb, r_u64, take_slice, take_u8, BitReader, BitWriter, Cursor,
 };
 use crate::lean_hash::{RefVal, SemState};
+use crate::mpz_codec::{
+    MpzDecoder, MpzEncoder, MPZ_ADAPTIVE_MIN_SINGLE_BYTES, MPZ_ADAPTIVE_MIN_TOTAL_BYTES,
+};
 use crate::olean::{
     align8, inspect_object, mpz_limb_bytes, scan_segment, OleanHeader, ScannedSegment, TAG_ARRAY,
     TAG_MAX_CTOR, TAG_MPZ, TAG_SCALAR_ARRAY, TAG_STRING,
@@ -77,6 +81,7 @@ impl TransformMode {
 
 pub struct EncodedStreams {
     pub has_exceptions: bool,
+    pub mpz_adaptive: bool,
     pub streams: [Vec<u8>; NUM_STREAMS],
 }
 
@@ -208,9 +213,7 @@ fn resolve_ptr(scanned: &[ScannedSegment], p: u64, cur_id: u32) -> RefVal {
         for s in scanned {
             let off = p.wrapping_sub(s.header.base_addr);
             if off < s.len as u64 {
-                let e = s.addr_map[(off >> 3) as usize];
-                if e != 0 {
-                    let tid = e - 1;
+                if let Some(tid) = s.addr_index.lookup((off >> 3) as usize) {
                     if tid < cur_id {
                         return RefVal::Obj(tid);
                     }
@@ -289,6 +292,8 @@ pub fn encode(
     segs: &[&[u8]],
     ref_segs: &[&[u8]],
     mode: TransformMode,
+    backend: Backend,
+    level: i32,
 ) -> Result<Option<EncodedStreams>> {
     let mut scanned = Vec::with_capacity(ref_segs.len() + segs.len());
     let mut next_id = 0u32;
@@ -302,14 +307,26 @@ pub fn encode(
     }
     let n_ref_objs = next_id as usize;
     let mut has_exceptions = false;
+    let mut total_mpz_bytes = 0u64;
+    let mut max_mpz_bytes = 0usize;
     for &b in segs {
         let Some(sc) = scan_segment(b, &mut next_id) else {
             return Ok(None);
         };
         has_exceptions |= sc.has_exceptions;
+        total_mpz_bytes = total_mpz_bytes.saturating_add(sc.mpz_bytes);
+        max_mpz_bytes = max_mpz_bytes.max(sc.max_mpz_bytes);
         scanned.push(sc);
     }
     let n_total_objs = next_id as usize;
+    let mpz_adaptive = backend != Backend::None
+        && (max_mpz_bytes >= MPZ_ADAPTIVE_MIN_SINGLE_BYTES
+            || total_mpz_bytes >= MPZ_ADAPTIVE_MIN_TOTAL_BYTES);
+    let mut mpz_enc = if mpz_adaptive {
+        Some(MpzEncoder::new(backend, level)?)
+    } else {
+        None
+    };
 
     // Pass 1b: simulate DFS stack on encoded segments to count non-top references
     // and collect unique external pointers.
@@ -670,9 +687,13 @@ pub fn encode(
                 streams[STREAM_TOKENS].push(TAG_MPZ);
                 let meta8 = &b[at + 8..at + 16];
                 let limbs = &b[at + 24..at + oh.raw_len];
-                let mz = &mut streams[STREAM_MPZ];
-                mz.extend_from_slice(meta8);
-                mz.extend_from_slice(limbs);
+                if let Some(ref mut me) = mpz_enc {
+                    me.encode_mpz(&mut streams[STREAM_MPZ], meta8, limbs)?;
+                } else {
+                    let mz = &mut streams[STREAM_MPZ];
+                    mz.extend_from_slice(meta8);
+                    mz.extend_from_slice(limbs);
+                }
                 sem.record_mpz(cur_id as usize, hdr.is_gmp(), meta8, limbs);
                 if is_exc {
                     let exc = &mut streams[STREAM_EXC_BYTES];
@@ -718,16 +739,21 @@ pub fn encode(
 
     Ok(Some(EncodedStreams {
         has_exceptions,
+        mpz_adaptive,
         streams,
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn decode(
-    streams: &[Vec<u8>; NUM_STREAMS],
+    streams: &[&[u8]; NUM_STREAMS],
     expected_seg_lens: &[usize],
     ref_segs: &[&[u8]],
     mode: TransformMode,
     has_exceptions: bool,
+    mpz_adaptive: bool,
+    backend: Backend,
+    archive_len: usize,
 ) -> Result<Vec<Vec<u8>>> {
     if !has_exceptions
         && (!streams[STREAM_EXC_BITS].is_empty() || !streams[STREAM_EXC_BYTES].is_empty())
@@ -780,9 +806,11 @@ pub fn decode(
         total_enc_objs = total_enc_objs
             .checked_add(cnt)
             .ok_or(Error::CorruptData("total object count overflow"))?;
-        let init_cap = exp_len
-            .min(32 * 1024 * 1024)
-            .min(prefix_len.saturating_add(cnt.saturating_mul(64)));
+        let trust_cap = archive_len.saturating_mul(32);
+        let small_cap = prefix_len
+            .saturating_add(cnt.saturating_mul(64))
+            .min(32 * 1024 * 1024);
+        let init_cap = exp_len.min(trust_cap.max(small_cap));
         let mut out = Vec::with_capacity(init_cap);
         out.extend_from_slice(hdr_bytes);
         outs.push(out);
@@ -847,10 +875,15 @@ pub fn decode(
     let mut sem = SemState::with_capacity(n_total_objs);
     populate_ref_semantics(ref_segs, &scanned_refs, &mut sem, Some(&mut obj_addrs));
 
-    let mut br_pred = BitReader::new(&streams[STREAM_PRED_FLAGS]);
-    let mut br_top = BitReader::new(&streams[STREAM_TOP_BITS]);
-    let mut br_shared = BitReader::new(&streams[STREAM_SHARED_BITS]);
-    let mut br_exc = BitReader::new(&streams[STREAM_EXC_BITS]);
+    let mut br_pred = BitReader::new(streams[STREAM_PRED_FLAGS]);
+    let mut br_top = BitReader::new(streams[STREAM_TOP_BITS]);
+    let mut br_shared = BitReader::new(streams[STREAM_SHARED_BITS]);
+    let mut br_exc = BitReader::new(streams[STREAM_EXC_BITS]);
+    let mut mpz_dec = if mpz_adaptive {
+        Some(MpzDecoder::new(backend)?)
+    } else {
+        None
+    };
 
     let mut sid_to_obj = Vec::new();
     for id in 0..n_ref_objs {
@@ -866,18 +899,18 @@ pub fn decode(
     let mut stack: Vec<u32> = Vec::with_capacity(4096);
     let mut refs_buf = Vec::with_capacity(16);
 
-    let tok_s = &streams[STREAM_TOKENS];
-    let ext_s = &streams[STREAM_PTR_EXT];
-    let eb_s = &streams[STREAM_EXTRA_BYTE];
-    let s8_s = &streams[STREAM_SCALARS_8];
-    let so_s = &streams[STREAM_SCALARS_OTHER];
-    let al_s = &streams[STREAM_ARR_LENS];
-    let sl_s = &streams[STREAM_STR_LENS];
-    let sb_s = &streams[STREAM_STR_BYTES];
-    let sa_s = &streams[STREAM_SARR];
-    let mz_s = &streams[STREAM_MPZ];
-    let oo_s = &streams[STREAM_OTHER_OBJ];
-    let ex_s = &streams[STREAM_EXC_BYTES];
+    let tok_s = streams[STREAM_TOKENS];
+    let ext_s = streams[STREAM_PTR_EXT];
+    let eb_s = streams[STREAM_EXTRA_BYTE];
+    let s8_s = streams[STREAM_SCALARS_8];
+    let so_s = streams[STREAM_SCALARS_OTHER];
+    let al_s = streams[STREAM_ARR_LENS];
+    let sl_s = streams[STREAM_STR_LENS];
+    let sb_s = streams[STREAM_STR_BYTES];
+    let sa_s = streams[STREAM_SARR];
+    let mz_s = streams[STREAM_MPZ];
+    let oo_s = streams[STREAM_OTHER_OBJ];
+    let ex_s = streams[STREAM_EXC_BYTES];
 
     let mut tp = 0usize;
     let mut pp = [0usize; NUM_PTR_ROLES];
@@ -1192,7 +1225,6 @@ pub fn decode(
                 if at.checked_add(aligned).is_none_or(|e| e > exp_len) {
                     return Err(Error::CorruptData("mpz exceeds segment length"));
                 }
-                let limbs = take_slice(mz_s, &mut mzp, bl, "mpz.limbs")?;
                 if is_exc {
                     out.extend_from_slice(take_slice(ex_s, &mut exp, 8, "exc.mpz_hdr")?);
                     let d_ptr = take_slice(ex_s, &mut exp, 8, "exc.mpz_d")?;
@@ -1206,8 +1238,19 @@ pub fn decode(
                     out.extend_from_slice(meta8);
                     out.extend_from_slice(&addr.wrapping_add(24).to_le_bytes());
                 }
-                out.extend_from_slice(limbs);
-                sem.record_mpz(cur_id as usize, hdr.is_gmp(), meta8, limbs);
+                let limbs_start = out.len();
+                if let Some(ref mut md) = mpz_dec {
+                    md.decode_limbs_into(mz_s, &mut mzp, bl, out)?;
+                } else {
+                    let limbs = take_slice(mz_s, &mut mzp, bl, "mpz.limbs")?;
+                    out.extend_from_slice(limbs);
+                }
+                sem.record_mpz(
+                    cur_id as usize,
+                    hdr.is_gmp(),
+                    meta8,
+                    &out[limbs_start..limbs_start + bl],
+                );
             } else {
                 // Other verbatim object tag (244, 245, 247, 251..=255).
                 if code < 244 {

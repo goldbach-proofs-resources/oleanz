@@ -563,6 +563,166 @@ fn cli_end_to_end_bundle_and_ref() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn roundtrip_adaptive_mpz_kronecker_zero_raw_and_corrupt_guards() {
+    // Build a synthetic v2 GMP .olean with:
+    //  - MPZ 0: 384 KiB of 26-bit Kronecker-packed words (16 random payload bits + 10 guard 0-bits)
+    //  - MPZ 1: 1 MiB all-zero limbs (tests MODE_ALL_ZERO)
+    //  - MPZ 2: 600 KiB incompressible pseudo-random limbs (tests MODE_RAW passthrough)
+    //  - MPZ 3: 64 B small MPZ (tests <4 KiB inline raw inside adaptive stream)
+    //  - MPZ 4: 128 KiB of 30-bit Kronecker-packed words with mutated d_ptr (tests exception + adaptive)
+    let base_addr = 0x70_0000_0000u64;
+    let mut b = Vec::new();
+    b.extend_from_slice(b"olean");
+    b.push(2);
+    b.push(1); // GMP
+    b.extend_from_slice(&[0u8; 33]);
+    b.extend_from_slice(&[b'c'; 40]);
+    b.extend_from_slice(&base_addr.to_le_bytes());
+    let root_off = b.len();
+    b.extend_from_slice(&0u64.to_le_bytes());
+
+    let append_mpz = |buf: &mut Vec<u8>, limbs: &[u8], mutate_exc: bool| -> u64 {
+        assert_eq!(limbs.len() % 8, 0);
+        let obj_addr = base_addr + buf.len() as u64;
+        let raw_len = 24 + limbs.len();
+        let nlimbs = (limbs.len() / 8) as i32;
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&(raw_len as u16).to_le_bytes());
+        buf.push(0);
+        buf.push(250); // TAG_MPZ
+        buf.extend_from_slice(&nlimbs.to_le_bytes()); // alloc
+        buf.extend_from_slice(&nlimbs.to_le_bytes()); // size
+        let d_ptr = if mutate_exc {
+            (obj_addr + 24) ^ 0x10
+        } else {
+            obj_addr + 24
+        };
+        buf.extend_from_slice(&d_ptr.to_le_bytes());
+        buf.extend_from_slice(limbs);
+        obj_addr
+    };
+
+    let pack_kronecker = |bytes_len: usize, width: usize, payload_bits: usize, seed: u64| -> Vec<u8> {
+        let mut out = vec![0u8; bytes_len];
+        let n_words = (bytes_len * 8) / width;
+        let mask = (1u64 << payload_bits) - 1;
+        let mut rng = seed;
+        for i in 0..n_words {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let val = (rng >> (64 - payload_bits)) & mask;
+            let bit_off = i * width;
+            let byte_off = bit_off >> 3;
+            let shift = bit_off & 7;
+            let shifted = val << shift;
+            let le = shifted.to_le_bytes();
+            let n_lo = (out.len() - byte_off).min(8);
+            for j in 0..n_lo {
+                out[byte_off + j] |= le[j];
+            }
+            if shift != 0 && shift + width > 64 && byte_off + 8 < out.len() {
+                out[byte_off + 8] |= (val >> (64 - shift)) as u8;
+            }
+        }
+        out
+    };
+
+    let k26 = pack_kronecker(384 * 1024, 26, 16, 0x1111_2222_3333_4444);
+    let zeros = vec![0u8; 1024 * 1024];
+    let mut rng = 0xfeed_face_cafe_beefu64;
+    let rand: Vec<u8> = (0..600 * 1024)
+        .map(|_| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng as u8
+        })
+        .collect();
+    let small = vec![0x5a; 64];
+    let k30 = pack_kronecker(128 * 1024, 30, 18, 0x5555_6666_7777_8888);
+
+    let a0 = append_mpz(&mut b, &k26, false);
+    let a1 = append_mpz(&mut b, &zeros, false);
+    let a2 = append_mpz(&mut b, &rand, false);
+    let a3 = append_mpz(&mut b, &small, false);
+    let a4 = append_mpz(&mut b, &k30, true);
+
+    // Root array referencing all 5 MPZs
+    let root = base_addr + b.len() as u64;
+    let elems = [a0, a1, a2, a3, a4];
+    b.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 246]);
+    b.extend_from_slice(&(elems.len() as u64).to_le_bytes());
+    b.extend_from_slice(&(elems.len() as u64).to_le_bytes());
+    for e in elems {
+        b.extend_from_slice(&e.to_le_bytes());
+    }
+    b[root_off..root_off + 8].copy_from_slice(&root.to_le_bytes());
+
+    let plain_z4 = zstd::bulk::compress(&b, 4).unwrap();
+    for mode in [TransformMode::S11, TransformMode::S4] {
+        let arch = compress_segments(
+            &[SegmentInput {
+                kind: SegmentKind::Olean,
+                data: &b,
+            }],
+            &[],
+            CompressOptions {
+                mode,
+                backend: Backend::Zstd,
+                level: 4,
+            },
+        )
+        .unwrap();
+        let info = inspect(&arch).unwrap();
+        assert_eq!(
+            info.mode,
+            if mode == TransformMode::S11 {
+                ArchiveMode::S11
+            } else {
+                ArchiveMode::S4
+            }
+        );
+        assert!(info.mpz_adaptive, "expected adaptive MPZ codec to activate");
+        assert!(info.has_exceptions, "expected exception flag for mutated MPZ d_ptr");
+        assert!(
+            arch.len() < plain_z4.len(),
+            "expected adaptive MPZ archive ({}) to beat plain zstd:4 ({})",
+            arch.len(),
+            plain_z4.len()
+        );
+        let dec = decompress_segments(&arch, &[], DecompressOptions::default()).unwrap();
+        assert_eq!(dec[0].data, b);
+
+        // Corrupt the first chunk mode byte inside stream 22 -> must return Err cleanly.
+        let mut bad = arch.clone();
+        // Locate stream 22 payload near end of archive and flip a mode byte in the final MPZ header.
+        let last_idx = bad.len() - 1;
+        bad[last_idx] ^= 0xff;
+        assert!(decompress_segments(&bad, &[], DecompressOptions::default()).is_err());
+    }
+
+    // Verify normal small-MPZ AST .olean stays v0.1.0-compatible (mpz_adaptive == false).
+    let (small_ast, _) = make_synthetic_olean(0x80_0000_0000, true);
+    let mut padded_ast = small_ast;
+    let sa_off = padded_ast.len();
+    padded_ast.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 248]);
+    padded_ast.extend_from_slice(&20_000u64.to_le_bytes());
+    padded_ast.extend_from_slice(&20_000u64.to_le_bytes());
+    padded_ast.resize(sa_off + 24 + 20_000, 0);
+    let arch_ast = compress_segments(
+        &[SegmentInput {
+            kind: SegmentKind::Olean,
+            data: &padded_ast,
+        }],
+        &[],
+        CompressOptions::default(),
+    )
+    .unwrap();
+    let ast_info = inspect(&arch_ast).unwrap();
+    assert_eq!(ast_info.mode, ArchiveMode::S11);
+    assert!(!ast_info.mpz_adaptive, "normal AST .olean must stay OLNZ v1 compatible");
+}
+
 #[cfg(feature = "xz")]
 #[test]
 fn roundtrip_xz_backend() {

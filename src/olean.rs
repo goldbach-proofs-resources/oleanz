@@ -193,13 +193,51 @@ pub fn inspect_object(b: &[u8], at: usize, hdr: &OleanHeader) -> Option<ObjHeade
     })
 }
 
+pub enum AddrIndex {
+    /// Direct O(1) lookup for normal dense AST segments (`map[at >> 3] = obj_id + 1`).
+    Dense(Vec<u32>),
+    /// Compact sorted word-offset table for sparse giant segments (e.g. MPZ/ScalarArray-heavy
+    /// `.olean`s where a dense table would waste hundreds of MiB on zeros).
+    Sparse {
+        start_id: u32,
+        word_offs: Vec<u32>,
+    },
+}
+
+impl AddrIndex {
+    #[inline(always)]
+    pub fn lookup(&self, word_off: usize) -> Option<u32> {
+        match self {
+            AddrIndex::Dense(map) => {
+                let e = *map.get(word_off)?;
+                if e != 0 {
+                    Some(e - 1)
+                } else {
+                    None
+                }
+            }
+            AddrIndex::Sparse {
+                start_id,
+                word_offs,
+            } => {
+                let w = u32::try_from(word_off).ok()?;
+                word_offs
+                    .binary_search(&w)
+                    .ok()
+                    .map(|idx| start_id + idx as u32)
+            }
+        }
+    }
+}
+
 pub struct ScannedSegment {
     pub header: OleanHeader,
     pub len: usize,
     pub obj_count: u32,
     pub has_exceptions: bool,
-    /// `addr_map[at >> 3] = obj_id + 1` (0 if not an object start).
-    pub addr_map: Vec<u32>,
+    pub mpz_bytes: u64,
+    pub max_mpz_bytes: usize,
+    pub addr_index: AddrIndex,
 }
 
 /// Scan an `.olean` segment and assign sequential object IDs starting at `*next_id`.
@@ -209,25 +247,68 @@ pub fn scan_segment(b: &[u8], next_id: &mut u32) -> Option<ScannedSegment> {
         return None;
     }
     let header = OleanHeader::parse(b)?;
-    let mut addr_map = vec![0u32; b.len() >> 3];
+    let n_words = b.len() >> 3;
+    let use_direct_dense = b.len() <= 8 * 1024 * 1024;
+    let mut dense_map = if use_direct_dense {
+        vec![0u32; n_words]
+    } else {
+        Vec::new()
+    };
+    let mut sparse_offs: Vec<u32> = Vec::new();
+
     let mut at = header.header_len + 8;
     let start_id = *next_id;
     let mut has_exceptions = false;
+    let mut mpz_bytes = 0u64;
+    let mut max_mpz_bytes = 0usize;
     while at < b.len() {
         let id = *next_id;
         *next_id = id.checked_add(1)?;
-        addr_map[at >> 3] = id.checked_add(1)?;
+        let word_off = at >> 3;
+        if use_direct_dense {
+            dense_map[word_off] = id.checked_add(1)?;
+        } else {
+            sparse_offs.push(u32::try_from(word_off).ok()?);
+        }
         let oh = inspect_object(b, at, &header)?;
         if !oh.is_standard {
             has_exceptions = true;
         }
+        if oh.tag == TAG_MPZ {
+            let limbs = oh.raw_len.saturating_sub(24);
+            mpz_bytes = mpz_bytes.saturating_add(limbs as u64);
+            if limbs > max_mpz_bytes {
+                max_mpz_bytes = limbs;
+            }
+        }
         at += oh.aligned_len;
     }
+
+    let obj_count = *next_id - start_id;
+    let addr_index = if use_direct_dense {
+        AddrIndex::Dense(dense_map)
+    } else if (obj_count as usize).saturating_mul(16) >= n_words {
+        // Dense AST segment (> 8 MiB, avg obj <= 128 B): build direct O(1) map for speed.
+        let mut map = vec![0u32; n_words];
+        for (i, &w) in sparse_offs.iter().enumerate() {
+            map[w as usize] = start_id + i as u32 + 1;
+        }
+        AddrIndex::Dense(map)
+    } else {
+        // Sparse giant segment (e.g. MPZ/ScalarArray-dominated): keep compact sorted table!
+        AddrIndex::Sparse {
+            start_id,
+            word_offs: sparse_offs,
+        }
+    };
+
     Some(ScannedSegment {
         header,
         len: b.len(),
-        obj_count: *next_id - start_id,
+        obj_count,
         has_exceptions,
-        addr_map,
+        mpz_bytes,
+        max_mpz_bytes,
+        addr_index,
     })
 }

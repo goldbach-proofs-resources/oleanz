@@ -17,7 +17,8 @@ General-purpose compressors (`zstd`, `xz`) achieve ~3–4× on Lean 4 `.olean` f
 3. **Shared-only ID compaction + split pointer streams**: Only the ~14–18% of objects referenced off-stack enter the shared-ID table. Pointers are split by structural role (`app_fn`, `app_arg`, `bind_*`, `const`, `name`, `arr`, `main`), encoded with a 2-tier delta-sorted top-4096 hot table, optional per-role MRU-64 (`s11`, delta on miss) vs pure absolute IDs (`s4`), and a prefix-varint with inline small scalars.
 4. **Per-stream compression**: Each of the 26 columnar streams is compressed independently (with a `raw_stream_mask` bitmask so tiny/incompressible streams remain raw).
 5. **External pointer dedup & `--ref` context**: Standalone `.olean.private` files deduplicate external pointers into a sorted delta table; passing `--ref Foo.olean --ref Foo.olean.server` restores full cross-segment hash prediction while keeping each archive separate.
-6. **Hardened bit-exact safety**: Zero-overhead exception escape stream (`exc_bits`/`exc_bytes`, empty unless triggered) preserves any non-standard `m_rc`, `cs_sz`, `other`, `str_len`, non-NUL/non-UTF-8 string, `mpz.d`, or non-zero padding. Unsupported versions (e.g. future `.olean` v3), unaligned files, or non-shrinking inputs automatically fall back to raw compressed frames. Decoding enforces strict bounds, header SHA-256 tag (4B), per-segment SHA-256, and a configurable `--max-size` limit (default 16 GiB).
+6. **Adaptive bounded-memory `mpz` codec (`v0.2.0`, `FLAG_MPZ_ADAPTIVE`)**: Computational Lean proofs with huge `Nat` (`TAG_MPZ`) payloads (Kronecker-packed polynomials, fixed-bit-width tables, sparse bit-banks, or high-entropy arithmetic products) are encoded in 512 KiB chunks directly from the input slice (no whole-file `mpz` copy, sparse address index for giant segments, streaming file output). Each chunk selects between `AllZero`, cache-tiled zero-expansion `BitPlane(B)` / signed `GrayBitPlane(B)` (detecting non-byte-aligned 12–128 bit widths via bit-slot and adjacent-bit-XOR entropy), high-entropy zero-copy `Raw` passthrough, or plain backend compression. Normal AST `.olean` files without large `mpz` payloads keep `FLAG_MPZ_ADAPTIVE = 0` and remain 100% readable by `v0.1.0`.
+7. **Hardened bit-exact safety**: Zero-overhead exception escape stream (`exc_bits`/`exc_bytes`, empty unless triggered) preserves any non-standard `m_rc`, `cs_sz`, `other`, `str_len`, non-NUL/non-UTF-8 string, `mpz.d`, or non-zero padding. Unsupported versions (e.g. future `.olean` v3), unaligned files, or non-shrinking inputs automatically fall back to raw compressed frames. Decoding enforces strict bounds, header SHA-256 tag (4B), per-segment SHA-256, and a configurable `--max-size` limit (default 16 GiB).
 
 ## Build
 
@@ -92,16 +93,37 @@ Representative single modules (all verified bit-exact):
 
 \* *Throughput note*: Measured under 12-thread load on an x86_64 CPU **without SHA-NI** (pure-Rust SHA-256 runs at ~149 MB/s per core and is included in both `oleanz` compress and default decompress timings, whereas the raw `zstd -4` baseline does not hash). Excluding decompression SHA-256 (`--no-verify`), `s11` decodes at **139.0 MB/s** 1-thread equiv (in CI pipelines that already hash `.olean`s with SHA-256, the header digest is reused rather than duplicated).
 
+### Large Computational `mpz` `.olean` & Mathlib Benchmarks (`v0.2.0`)
+
+Tested on **944 real production Goldbach CI `.olean` files (`145,779 MiB` / `142.36 GiB` raw, heavily dominated by 50–928 MiB `TAG_MPZ` payloads)** and **Mathlib `Algebra/Group` (163 modules / 489 3-part files, `79.59 MiB` raw)** on x86_64 with SHA-NI (100% SHA-256 bit-exact, 0 fallbacks):
+
+- **Full 944-file `mpz`-heavy corpus (`142.36 GiB` raw)**:
+  - Raw `zstd -4`: `49,919.45 MiB` (`2.92×`, `c=203.5 MB/s`, `d=635.8 MB/s`)
+  - **`oleanz v0.2.0` (`s11 zstd -4`)**: **`44,000.50 MiB` (`3.31×`, `-5,919 MiB` / `-11.9%` smaller than `zstd -4`, `c=172.0 MB/s`, `d=251.8 MB/s` incl. SHA-256)**
+- **Representative giant `>=50 MiB` `mpz` `.olean`s (`v0.1.0` vs `v0.2.0`)**:
+
+| Module | Raw | Raw `zstd -4` | `v0.1.0` (size / enc / RSS) | **`v0.2.0` (size / vs `zstd-4` / enc / RSS)** |
+|---|---:|---:|---|---|
+| `Q37Powers` (`mpz` mixed 26b + high-entropy) | `927.6 MiB` | `492.2 MiB` (`3.4s`) | `492.0 MiB` / `11.8s` / `4,757 MiB` | **`487.0 MiB` (`-1.1%`) / `5.0s` / `1,422 MiB` (`-70%` RSS)** |
+| `Q36FacA` (signed 24b Kronecker `mpz`) | `711.1 MiB` | `234.5 MiB` (`5.3s`) | `233.3 MiB` / `7.9s` / `1,894 MiB` | **`204.3 MiB` (`-12.9%`) / `4.8s` / `922 MiB` (`-51%` RSS)** |
+| `Q44Blocks` (25b Kronecker `mpz`) | `439.9 MiB` | `25.8 MiB` (`0.9s`) | `25.3 MiB` / `2.0s` / `934 MiB` | **`18.1 MiB` (`-29.8%`) / `2.0s` / `469 MiB` (`-50%` RSS)** |
+| `N101G` (30b Kronecker `mpz`) | `133.4 MiB` | `42.1 MiB` (`1.0s`) | `42.0 MiB` / `1.3s` / `356 MiB` | **`30.4 MiB` (`-27.7%`) / `1.1s` / `170 MiB` (`-52%` RSS)** |
+| `Sources112` (24b/96b `mpz`) | `59.1 MiB` | `6.2 MiB` (`0.2s`) | `5.6 MiB` / `0.3s` / `134 MiB` | **`4.1 MiB` (`-34.1%`) / `0.5s` / `71 MiB` (`-47%` RSS)** |
+| `Mathlib/Algebra/Group` (163 mods / 489 3-part) | `79.6 MiB` | `24.3 MiB` (`3.27×`) | — | **`4.48 MiB` (`17.76×`, `5.43×` smaller than `zstd -4`)** |
+
 ## Archive Format (`OLNZ\x01`)
 
 ```text
 magic[4] = "OLNZ" | version[1] = 1 | mode[1] (0=raw,1=s11,2=s4) | backend[1] (0=none,1=zstd,2=xz) | flags[1]
+  flags: bit 0 = HAS_EXCEPTIONS, bit 1 = PER_STREAM, bit 2 = MPZ_ADAPTIVE (v0.2.0+)
 n_refs: uleb | (orig_len: uleb, sha256[32]) * n_refs
 n_segs: uleb | (kind[1], orig_len: uleb, sha256[32]) * n_segs
 header_sha256_prefix[4]
 payload:
   - mode 0 (raw): comp_len: uleb | bytes[comp_len]
   - mode 1/2:     n_streams[1]=26 | raw_stream_mask[4 LE] | orig_len[26] | comp_len[26] | stream_bytes...
+    (when MPZ_ADAPTIVE is set, stream 22 is marked raw in raw_stream_mask and self-framed per 512 KiB chunk:
+     0=RAW, 1=ALL_ZERO, 2=BACKEND_PLAIN, 3=BITPLANE(B)+BACKEND, 4=GRAY_BITPLANE(B)+BACKEND)
 ```
 
 Note: If a `--ref` compression falls back to `mode 0` (raw), `n_refs` is written as `0`; decompressing a raw fallback accepts either empty or supplied `--ref` arguments.

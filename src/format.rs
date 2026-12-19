@@ -4,8 +4,9 @@
 use crate::backend::{Backend, CodecDecoder, CodecEncoder};
 use crate::error::{Error, Result};
 use crate::io_bits::{put_uleb, Cursor};
-use crate::transform::{self, TransformMode, NUM_STREAMS};
+use crate::transform::{self, TransformMode, NUM_STREAMS, STREAM_MPZ};
 use sha2::{Digest, Sha256};
+use std::io::Write;
 
 pub const MAGIC: &[u8; 4] = b"OLNZ";
 pub const VERSION: u8 = 1;
@@ -15,7 +16,8 @@ pub const DEFAULT_MAX_EXPANDED_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
 
 const FLAG_HAS_EXCEPTIONS: u8 = 1 << 0;
 const FLAG_PER_STREAM: u8 = 1 << 1;
-const KNOWN_FLAGS: u8 = FLAG_HAS_EXCEPTIONS | FLAG_PER_STREAM;
+const FLAG_MPZ_ADAPTIVE: u8 = 1 << 2;
+const KNOWN_FLAGS: u8 = FLAG_HAS_EXCEPTIONS | FLAG_PER_STREAM | FLAG_MPZ_ADAPTIVE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -143,6 +145,7 @@ pub struct ArchiveInfo {
     pub backend: Backend,
     pub has_exceptions: bool,
     pub per_stream: bool,
+    pub mpz_adaptive: bool,
     pub refs: Vec<RefInfo>,
     pub segments: Vec<SegmentInfo>,
     pub total_orig_bytes: u64,
@@ -216,40 +219,158 @@ fn write_header(
     out.extend_from_slice(&hdr_tag[..4]);
 }
 
-fn build_raw_archive(
-    segs: &[SegmentInput<'_>],
+enum PreparedArchive<'a> {
+    Raw {
+        prefix: Vec<u8>,
+        payload_owned: Option<Vec<u8>>,
+        payload_borrowed: &'a [u8],
+        backend: Backend,
+    },
+    Streams {
+        prefix: Vec<u8>,
+        chunks: Vec<Vec<u8>>,
+        mode: ArchiveMode,
+        backend: Backend,
+    },
+}
+
+impl<'a> PreparedArchive<'a> {
+    fn total_len(&self) -> usize {
+        match self {
+            PreparedArchive::Raw {
+                prefix,
+                payload_owned,
+                payload_borrowed,
+                ..
+            } => prefix.len() + payload_owned.as_deref().unwrap_or(payload_borrowed).len(),
+            PreparedArchive::Streams { prefix, chunks, .. } => {
+                prefix.len() + chunks.iter().map(|c| c.len()).sum::<usize>()
+            }
+        }
+    }
+
+    fn mode(&self) -> ArchiveMode {
+        match self {
+            PreparedArchive::Raw { .. } => ArchiveMode::RawFallback,
+            PreparedArchive::Streams { mode, .. } => *mode,
+        }
+    }
+
+    fn backend(&self) -> Backend {
+        match self {
+            PreparedArchive::Raw { backend, .. } | PreparedArchive::Streams { backend, .. } => {
+                *backend
+            }
+        }
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.total_len());
+        match self {
+            PreparedArchive::Raw {
+                prefix,
+                payload_owned,
+                payload_borrowed,
+                ..
+            } => {
+                out.extend_from_slice(&prefix);
+                out.extend_from_slice(payload_owned.as_deref().unwrap_or(payload_borrowed));
+            }
+            PreparedArchive::Streams { prefix, chunks, .. } => {
+                out.extend_from_slice(&prefix);
+                for c in chunks {
+                    out.extend_from_slice(&c);
+                }
+            }
+        }
+        out
+    }
+
+    fn write_all<W: Write>(self, writer: &mut W) -> Result<u64> {
+        let len = self.total_len() as u64;
+        match self {
+            PreparedArchive::Raw {
+                prefix,
+                payload_owned,
+                payload_borrowed,
+                ..
+            } => {
+                writer.write_all(&prefix)?;
+                writer.write_all(payload_owned.as_deref().unwrap_or(payload_borrowed))?;
+            }
+            PreparedArchive::Streams { prefix, chunks, .. } => {
+                writer.write_all(&prefix)?;
+                for c in chunks {
+                    writer.write_all(&c)?;
+                }
+            }
+        }
+        Ok(len)
+    }
+}
+
+fn prepare_raw_archive<'a>(
+    segs: &[SegmentInput<'a>],
     seg_infos: &[SegmentInfo],
     ref_infos: &[RefInfo],
     backend: Backend,
     encoder: &mut CodecEncoder,
-) -> Result<Vec<u8>> {
-    let total: usize = segs.iter().map(|s| s.data.len()).sum();
-    let mut concat = Vec::with_capacity(total);
-    for s in segs {
-        concat.extend_from_slice(s.data);
-    }
-    let (used_backend, payload) = if backend == Backend::None || concat.is_empty() {
-        (Backend::None, concat)
+) -> Result<PreparedArchive<'a>> {
+    let owned_concat: Option<Vec<u8>> = if segs.len() == 1 {
+        None
     } else {
-        let comp = encoder.compress(&concat)?;
-        if comp.len() < concat.len() {
-            (backend, comp)
-        } else {
-            (Backend::None, concat)
+        let total: usize = segs.iter().map(|s| s.data.len()).sum();
+        let mut concat = Vec::with_capacity(total);
+        for s in segs {
+            concat.extend_from_slice(s.data);
         }
+        Some(concat)
     };
-    let mut out = Vec::with_capacity(16 + seg_infos.len() * 42 + ref_infos.len() * 40 + payload.len());
-    write_header(&mut out, ArchiveMode::RawFallback, used_backend, 0, ref_infos, seg_infos);
-    put_uleb(&mut out, payload.len() as u64);
-    out.extend_from_slice(&payload);
-    Ok(out)
+    let raw_slice: &[u8] = match &owned_concat {
+        Some(v) => v.as_slice(),
+        None => segs[0].data,
+    };
+    let (used_backend, payload_owned, payload_borrowed): (Backend, Option<Vec<u8>>, &'a [u8]) =
+        if backend == Backend::None || raw_slice.is_empty() {
+            if let Some(concat) = owned_concat {
+                (Backend::None, Some(concat), &[])
+            } else {
+                (Backend::None, None, segs[0].data)
+            }
+        } else {
+            let comp = encoder.compress(raw_slice)?;
+            if comp.len() < raw_slice.len() {
+                (backend, Some(comp), &[])
+            } else if let Some(concat) = owned_concat {
+                (Backend::None, Some(concat), &[])
+            } else {
+                (Backend::None, None, segs[0].data)
+            }
+        };
+    let payload_len = payload_owned.as_deref().unwrap_or(payload_borrowed).len();
+    let mut prefix = Vec::with_capacity(24 + seg_infos.len() * 42 + ref_infos.len() * 40);
+    write_header(
+        &mut prefix,
+        ArchiveMode::RawFallback,
+        used_backend,
+        0,
+        ref_infos,
+        seg_infos,
+    );
+    put_uleb(&mut prefix, payload_len as u64);
+    Ok(PreparedArchive::Raw {
+        prefix,
+        payload_owned,
+        payload_borrowed,
+        backend: used_backend,
+    })
 }
 
-pub fn compress_segments(
-    segs: &[SegmentInput<'_>],
+fn prepare_archive<'a>(
+    segs: &[SegmentInput<'a>],
     refs: &[&[u8]],
     opts: CompressOptions,
-) -> Result<Vec<u8>> {
+) -> Result<PreparedArchive<'a>> {
     if segs.is_empty() {
         return Err(Error::InvalidArgument("at least one segment is required".into()));
     }
@@ -286,64 +407,100 @@ pub fn compress_segments(
     let mut encoder = CodecEncoder::new(opts.backend, opts.level)?;
     let raw_slices: Vec<&[u8]> = segs.iter().map(|s| s.data).collect();
 
-    let transformed = transform::encode(&raw_slices, refs, opts.mode)?;
+    let transformed = transform::encode(&raw_slices, refs, opts.mode, opts.backend, opts.level)?;
     let Some(enc) = transformed else {
-        // Unsupported/non-standard-framed input: raw fallback requires no refs on decode.
-        return build_raw_archive(segs, &seg_infos, &[], opts.backend, &mut encoder);
+        return prepare_raw_archive(segs, &seg_infos, &[], opts.backend, &mut encoder);
     };
 
+    let has_exceptions = enc.has_exceptions;
+    let mpz_adaptive = enc.mpz_adaptive;
     let mut raw_mask = 0u32;
+    let mut orig_lens = [0usize; NUM_STREAMS];
     let mut comp_chunks: Vec<Vec<u8>> = Vec::with_capacity(NUM_STREAMS);
-    for (i, s) in enc.streams.iter().enumerate() {
+    for (i, s) in enc.streams.into_iter().enumerate() {
+        orig_lens[i] = s.len();
         if s.is_empty() {
             comp_chunks.push(Vec::new());
             continue;
         }
-        if opts.backend == Backend::None || s.len() <= 16 {
+        if (i == STREAM_MPZ && mpz_adaptive) || opts.backend == Backend::None || s.len() <= 16 {
             raw_mask |= 1u32 << i;
-            comp_chunks.push(s.clone());
+            comp_chunks.push(s);
         } else {
-            let c = encoder.compress(s)?;
+            let c = encoder.compress(&s)?;
             if c.len() < s.len() {
+                drop(s);
                 comp_chunks.push(c);
             } else {
+                drop(c);
                 raw_mask |= 1u32 << i;
-                comp_chunks.push(s.clone());
+                comp_chunks.push(s);
             }
         }
     }
 
     let mut flags = FLAG_PER_STREAM;
-    if enc.has_exceptions {
+    if has_exceptions {
         flags |= FLAG_HAS_EXCEPTIONS;
+    }
+    if mpz_adaptive {
+        flags |= FLAG_MPZ_ADAPTIVE;
     }
     let amode = match opts.mode {
         TransformMode::S11 => ArchiveMode::S11,
         TransformMode::S4 => ArchiveMode::S4,
     };
-    let payload_sum: usize = comp_chunks.iter().map(|c| c.len()).sum();
-    let mut out = Vec::with_capacity(256 + ref_infos.len() * 42 + seg_infos.len() * 42 + payload_sum);
-    write_header(&mut out, amode, opts.backend, flags, &ref_infos, &seg_infos);
-    out.push(NUM_STREAMS as u8);
-    out.extend_from_slice(&raw_mask.to_le_bytes());
-    for s in &enc.streams {
-        put_uleb(&mut out, s.len() as u64);
+    let mut prefix = Vec::with_capacity(256 + ref_infos.len() * 42 + seg_infos.len() * 42);
+    write_header(&mut prefix, amode, opts.backend, flags, &ref_infos, &seg_infos);
+    prefix.push(NUM_STREAMS as u8);
+    prefix.extend_from_slice(&raw_mask.to_le_bytes());
+    for &ol in &orig_lens {
+        put_uleb(&mut prefix, ol as u64);
     }
     for c in &comp_chunks {
-        put_uleb(&mut out, c.len() as u64);
+        put_uleb(&mut prefix, c.len() as u64);
     }
-    for c in &comp_chunks {
-        out.extend_from_slice(c);
-    }
+    let prepared = PreparedArchive::Streams {
+        prefix,
+        chunks: comp_chunks,
+        mode: amode,
+        backend: opts.backend,
+    };
 
-    // For tiny files or poor ratios (< 2x), check whether raw fallback is smaller.
-    if total_raw <= 16 * 1024 || out.len().saturating_mul(2) >= total_raw {
-        let raw_arch = build_raw_archive(segs, &seg_infos, &[], opts.backend, &mut encoder)?;
-        if raw_arch.len() <= out.len() {
+    let out_len = prepared.total_len();
+    let check_fallback = total_raw <= 16 * 1024
+        || out_len >= total_raw
+        || (!mpz_adaptive && total_raw <= 4 * 1024 * 1024 && out_len.saturating_mul(2) >= total_raw);
+    if check_fallback {
+        let raw_arch = prepare_raw_archive(segs, &seg_infos, &[], opts.backend, &mut encoder)?;
+        if raw_arch.total_len() <= out_len {
             return Ok(raw_arch);
         }
     }
-    Ok(out)
+    Ok(prepared)
+}
+
+pub fn compress_segments(
+    segs: &[SegmentInput<'_>],
+    refs: &[&[u8]],
+    opts: CompressOptions,
+) -> Result<Vec<u8>> {
+    Ok(prepare_archive(segs, refs, opts)?.into_vec())
+}
+
+/// Compress segments directly into `writer` without allocating a second full-archive buffer in RAM.
+/// Returns `(bytes_written, ArchiveMode, Backend)`.
+pub fn compress_segments_to_writer<W: Write>(
+    segs: &[SegmentInput<'_>],
+    refs: &[&[u8]],
+    opts: CompressOptions,
+    writer: &mut W,
+) -> Result<(u64, ArchiveMode, Backend)> {
+    let prepared = prepare_archive(segs, refs, opts)?;
+    let mode = prepared.mode();
+    let backend = prepared.backend();
+    let written = prepared.write_all(writer)?;
+    Ok((written, mode, backend))
 }
 
 struct ParsedHeader {
@@ -496,6 +653,7 @@ pub fn inspect(archive: &[u8]) -> Result<ArchiveInfo> {
         backend: hdr.backend,
         has_exceptions: hdr.flags & FLAG_HAS_EXCEPTIONS != 0,
         per_stream: hdr.flags & FLAG_PER_STREAM != 0,
+        mpz_adaptive: hdr.flags & FLAG_MPZ_ADAPTIVE != 0,
         refs: hdr.refs,
         segments: hdr.segments,
         total_orig_bytes: hdr.total_orig_bytes,
@@ -527,6 +685,25 @@ pub fn decompress_segments(
         let mut dec = CodecDecoder::new(hdr.backend)?;
         let concat = dec.decompress_exact(comp_bytes, total_usize)?;
         let mut out = Vec::with_capacity(hdr.segments.len());
+        if hdr.segments.len() == 1 {
+            let si = &hdr.segments[0];
+            if opts.verify_checksum {
+                let actual = sha256_bytes(&concat);
+                if actual != si.sha256 {
+                    return Err(Error::ChecksumMismatch {
+                        segment: 0,
+                        expected: si.sha256,
+                        actual,
+                    });
+                }
+            }
+            out.push(DecodedSegment {
+                kind: si.kind,
+                data: concat,
+                sha256: si.sha256,
+            });
+            return Ok(out);
+        }
         let mut pos = 0usize;
         for (i, si) in hdr.segments.iter().enumerate() {
             let slen = usize::try_from(si.orig_len)
@@ -621,11 +798,18 @@ pub fn decompress_segments(
     }
     c.finish()?;
 
+    let mpz_adaptive = hdr.flags & FLAG_MPZ_ADAPTIVE != 0;
+    if mpz_adaptive && ol[STREAM_MPZ] > 0 && ((raw_mask >> STREAM_MPZ) & 1 == 0) {
+        return Err(Error::CorruptData("adaptive mpz stream must be marked raw in outer mask"));
+    }
+
     let mut dec = CodecDecoder::new(hdr.backend)?;
-    let mut streams: [Vec<u8>; NUM_STREAMS] = std::array::from_fn(|_| Vec::new());
+    let mut owned_streams: [Vec<u8>; NUM_STREAMS] = std::array::from_fn(|_| Vec::new());
+    let mut is_raw_arr = [false; NUM_STREAMS];
     for i in 0..NUM_STREAMS {
         let exp = usize::try_from(ol[i]).map_err(|_| Error::CorruptData("stream len overflow"))?;
         let is_raw = (raw_mask >> i) & 1 != 0;
+        is_raw_arr[i] = is_raw;
         if exp == 0 && (is_raw || !slices[i].is_empty()) {
             return Err(Error::CorruptData("empty stream must have raw=0 and comp_len=0"));
         }
@@ -633,11 +817,18 @@ pub fn decompress_segments(
             if slices[i].len() != exp {
                 return Err(Error::CorruptData("raw stream length mismatch"));
             }
-            streams[i] = slices[i].to_vec();
+            // Zero-copy: borrow directly from `archive` instead of copying into `owned_streams[i]`!
         } else {
-            streams[i] = dec.decompress_exact(slices[i], exp)?;
+            owned_streams[i] = dec.decompress_exact(slices[i], exp)?;
         }
     }
+    let stream_refs: [&[u8]; NUM_STREAMS] = std::array::from_fn(|i| {
+        if is_raw_arr[i] {
+            slices[i]
+        } else {
+            owned_streams[i].as_slice()
+        }
+    });
 
     let expected_lens: Vec<usize> = hdr
         .segments
@@ -650,7 +841,16 @@ pub fn decompress_segments(
         ArchiveMode::RawFallback => unreachable!(),
     };
     let has_exc = hdr.flags & FLAG_HAS_EXCEPTIONS != 0;
-    let decoded = transform::decode(&streams, &expected_lens, refs, tmode, has_exc)?;
+    let decoded = transform::decode(
+        &stream_refs,
+        &expected_lens,
+        refs,
+        tmode,
+        has_exc,
+        mpz_adaptive,
+        hdr.backend,
+        archive.len(),
+    )?;
 
     let mut out = Vec::with_capacity(decoded.len());
     for (i, (data, si)) in decoded.into_iter().zip(hdr.segments.iter()).enumerate() {

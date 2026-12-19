@@ -68,12 +68,20 @@ impl CodecEncoder {
         }
         match self.backend {
             Backend::None => Ok(data.to_vec()),
-            Backend::Zstd => self
-                .zstd
-                .as_mut()
-                .expect("zstd compressor initialized")
-                .compress(data)
-                .map_err(|e| Error::Codec(format!("zstd compress: {e}"))),
+            Backend::Zstd => {
+                let mut out = self
+                    .zstd
+                    .as_mut()
+                    .expect("zstd compressor initialized")
+                    .compress(data)
+                    .map_err(|e| Error::Codec(format!("zstd compress: {e}")))?;
+                // `zstd::bulk::Compressor::compress` reserves `compress_bound(data.len())`.
+                // Release unused slack on well-compressed large streams so peak RSS stays tight.
+                if out.capacity().saturating_sub(out.len()) > 64 * 1024 {
+                    out.shrink_to_fit();
+                }
+                Ok(out)
+            }
             Backend::Xz => compress_xz(data, self.level),
         }
     }
@@ -135,6 +143,63 @@ impl CodecDecoder {
                 }
             }
             Backend::Xz => decompress_xz_exact(data, expected_len),
+        }
+    }
+
+    /// Decompress `data` into exactly `expected_len` bytes and append directly into `out`.
+    /// Intended for bounded chunks (e.g. `<= 512 KiB` adaptive MPZ chunks) to avoid extra copies.
+    pub fn decompress_exact_append(
+        &mut self,
+        data: &[u8],
+        expected_len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if expected_len == 0 {
+            if data.is_empty() {
+                return Ok(());
+            }
+            return Err(Error::CorruptData("non-empty payload for zero-length stream"));
+        }
+        match self.backend {
+            Backend::None => {
+                if data.len() != expected_len {
+                    return Err(Error::CorruptData("raw stream length mismatch"));
+                }
+                out.extend_from_slice(data);
+                Ok(())
+            }
+            Backend::Zstd => {
+                let safe_bulk_cap = data.len().saturating_mul(64).max(1024 * 1024);
+                if expected_len <= safe_bulk_cap {
+                    let base = out.len();
+                    out.resize(base + expected_len, 0);
+                    let n = self
+                        .zstd
+                        .as_mut()
+                        .expect("zstd decompressor initialized")
+                        .decompress_to_buffer(data, &mut out[base..base + expected_len])
+                        .map_err(|e| {
+                            out.truncate(base);
+                            Error::Codec(format!("zstd decompress: {e}"))
+                        })?;
+                    if n != expected_len {
+                        out.truncate(base);
+                        return Err(Error::CorruptData("zstd decoded length mismatch"));
+                    }
+                    Ok(())
+                } else {
+                    let dec = zstd::stream::read::Decoder::new(data)
+                        .map_err(|e| Error::Codec(format!("zstd stream init: {e}")))?;
+                    let chunk = read_exact_bounded(dec, expected_len, "zstd")?;
+                    out.extend_from_slice(&chunk);
+                    Ok(())
+                }
+            }
+            Backend::Xz => {
+                let chunk = decompress_xz_exact(data, expected_len)?;
+                out.extend_from_slice(&chunk);
+                Ok(())
+            }
         }
     }
 }
