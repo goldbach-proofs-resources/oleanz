@@ -1,7 +1,8 @@
 use oleanz::{
     compress_segments, decompress_segments, decompress_segments_to_writers, inspect,
-    inspect_header, verify, verify_with_opts, ArchiveMode, Backend, CompressOptions,
-    DecompressOptions, Error, SegmentInput, SegmentKind, TransformMode, MAGIC,
+    inspect_header, inspect_pack, pack_modules_to_writer, unpack_modules, verify, verify_pack,
+    verify_with_opts, ArchiveMode, Backend, CompressOptions, DecompressOptions, Error,
+    PackModuleInput, PackOptions, SegmentInput, SegmentKind, TransformMode, MAGIC,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -131,10 +132,15 @@ fn make_synthetic_olean(base_addr: u64, gmp: bool) -> (Vec<u8>, u64) {
 }
 
 #[test]
-fn roundtrip_synthetic_s12_s11_s4_and_raw_backend() {
+fn roundtrip_synthetic_s13_s12_s11_s4_and_raw_backend() {
     for gmp in [true, false] {
         let (raw, _) = make_synthetic_olean(0x1_0000_0000, gmp);
-        for mode in [TransformMode::S12, TransformMode::S11, TransformMode::S4] {
+        for mode in [
+            TransformMode::S13,
+            TransformMode::S12,
+            TransformMode::S11,
+            TransformMode::S4,
+        ] {
             for backend in [Backend::Zstd, Backend::None] {
                 let arch = compress_segments(
                     &[SegmentInput {
@@ -199,6 +205,7 @@ fn roundtrip_exceptions_nonstandard_headers_padding_non_utf8_mpz() {
     let _ = big;
 
     for (mode, expected_amode) in [
+        (TransformMode::S13, ArchiveMode::S13),
         (TransformMode::S12, ArchiveMode::S12),
         (TransformMode::S11, ArchiveMode::S11),
     ] {
@@ -262,7 +269,7 @@ fn roundtrip_ref_context_and_external_pointer_dedup() {
     .unwrap();
     let info = inspect(&with_ref).unwrap();
     assert_eq!(info.refs.len(), 1);
-    assert_eq!(info.mode, ArchiveMode::S12);
+    assert_eq!(info.mode, ArchiveMode::S13);
 
     // Missing ref fails
     assert!(decompress_segments(&with_ref, &[], DecompressOptions::default()).is_err());
@@ -670,7 +677,12 @@ fn roundtrip_adaptive_mpz_kronecker_zero_raw_and_corrupt_guards() {
     b[root_off..root_off + 8].copy_from_slice(&root.to_le_bytes());
 
     let plain_z4 = zstd::bulk::compress(&b, 4).unwrap();
-    for mode in [TransformMode::S12, TransformMode::S11, TransformMode::S4] {
+    for mode in [
+        TransformMode::S13,
+        TransformMode::S12,
+        TransformMode::S11,
+        TransformMode::S4,
+    ] {
         let arch = compress_segments(
             &[SegmentInput {
                 kind: SegmentKind::Olean,
@@ -689,6 +701,7 @@ fn roundtrip_adaptive_mpz_kronecker_zero_raw_and_corrupt_guards() {
         assert_eq!(
             info.mode,
             match mode {
+                TransformMode::S13 => ArchiveMode::S13,
                 TransformMode::S12 => ArchiveMode::S12,
                 TransformMode::S11 => ArchiveMode::S11,
                 TransformMode::S4 => ArchiveMode::S4,
@@ -895,15 +908,53 @@ fn s12_curried_spine_varint_split_beats_s11_and_parallel_is_deterministic() {
     )
     .unwrap();
 
-    assert_eq!(arch_s12_1t, arch_s12_4t, "parallel S12 must be byte-identical to 1t S12");
+    let arch_s13_1t = compress_segments(
+        &seg,
+        &[],
+        CompressOptions {
+            mode: TransformMode::S13,
+            backend: Backend::Zstd,
+            level: 4,
+            threads: 1,
+        },
+    )
+    .unwrap();
+    let arch_s13_4t = compress_segments(
+        &seg,
+        &[],
+        CompressOptions {
+            mode: TransformMode::S13,
+            backend: Backend::Zstd,
+            level: 4,
+            threads: 4,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        arch_s12_1t, arch_s12_4t,
+        "parallel S12 must be byte-identical to 1t S12"
+    );
+    assert_eq!(
+        arch_s13_1t, arch_s13_4t,
+        "parallel S13 must be byte-identical to 1t S13"
+    );
     assert!(
         arch_s12_1t.len() < arch_s11.len(),
         "expected S12 ({}) < S11 ({}) on curried Expr.app DAG",
         arch_s12_1t.len(),
         arch_s11.len()
     );
+    assert!(
+        arch_s13_1t.len() < arch_s12_1t.len(),
+        "expected S13 ({}) < S12 ({}) on curried Expr.app DAG",
+        arch_s13_1t.len(),
+        arch_s12_1t.len()
+    );
     let hdr = inspect_header(&arch_s12_1t, 64 * 1024 * 1024).unwrap();
     assert_eq!(hdr.mode, ArchiveMode::S12);
+    let hdr13 = inspect_header(&arch_s13_1t, 64 * 1024 * 1024).unwrap();
+    assert_eq!(hdr13.mode, ArchiveMode::S13);
     let dec = decompress_segments(
         &arch_s12_1t,
         &[],
@@ -914,13 +965,306 @@ fn s12_curried_spine_varint_split_beats_s11_and_parallel_is_deterministic() {
     )
     .unwrap();
     assert_eq!(dec[0].data, b);
+    let dec13 = decompress_segments(
+        &arch_s13_1t,
+        &[],
+        DecompressOptions {
+            threads: 4,
+            ..DecompressOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(dec13[0].data, b);
+}
+
+#[test]
+fn s13_canonical_preorder_spine_and_dead_object_postorder_fallback() {
+    // 1. Strictly canonical left-to-right DFS .olean with deep SPINE(20) chains (tests SPINE_LONG!),
+    //    shared intermediate spines, nested apps, regular ctors, arrays, strings, scalar arrays, MPZs.
+    let base = 0xa0_0000_0000u64;
+    let mut b = Vec::new();
+    b.extend_from_slice(b"olean");
+    b.push(2);
+    b.push(1);
+    b.extend_from_slice(&[0u8; 33]);
+    b.extend_from_slice(&[b'e'; 40]);
+    b.extend_from_slice(&base.to_le_bytes());
+    let root_off = b.len();
+    b.extend_from_slice(&0u64.to_le_bytes());
+
+    let push_str = |buf: &mut Vec<u8>, s: &str| -> u64 {
+        let addr = base + buf.len() as u64;
+        buf.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 249]);
+        buf.extend_from_slice(&((s.len() + 1) as u64).to_le_bytes());
+        buf.extend_from_slice(&((s.len() + 1) as u64).to_le_bytes());
+        buf.extend_from_slice(&(s.chars().count() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(0);
+        while buf.len() & 7 != 0 {
+            buf.push(0);
+        }
+        addr
+    };
+    let push_app = |buf: &mut Vec<u8>, f: u64, a: u64, h: u64| -> u64 {
+        let addr = base + buf.len() as u64;
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&32u16.to_le_bytes());
+        buf.push(2);
+        buf.push(5);
+        buf.extend_from_slice(&f.to_le_bytes());
+        buf.extend_from_slice(&a.to_le_bytes());
+        buf.extend_from_slice(&h.to_le_bytes());
+        addr
+    };
+
+    // Build canonical left-to-right DFS: root Array contains 200 items, each built in DFS order.
+    let mut items = Vec::new();
+    // First item introduces shared head and a 20-arg spine (exercises SPINE_LONG k=20!)
+    let h0 = push_str(&mut b, "Mathlib.Group.mul_assoc");
+    let mut cur = h0;
+    for j in 0..20u64 {
+        let arg = push_str(&mut b, &format!("arg_{j}"));
+        cur = push_app(&mut b, cur, arg, j.wrapping_mul(0x9e37));
+    }
+    let shared_spine = cur;
+    items.push(shared_spine);
+
+    // Next 200 items reuse h0 and shared_spine (some inline sub-spines, some non-inline)
+    for i in 1..=200u64 {
+        let mut s = if i % 5 == 0 {
+            // Inline nested spine head where intermediate app is shared
+            let a0 = push_str(&mut b, &format!("h_{i}"));
+            push_app(&mut b, a0, h0, i)
+        } else {
+            h0
+        };
+        for j in 0..4u64 {
+            let arg = if j == 0 {
+                h0
+            } else if j == 1 {
+                shared_spine
+            } else if j == 2 {
+                ((i + j) << 1) | 1
+            } else {
+                push_str(&mut b, &format!("leaf_{i}_{j}"))
+            };
+            s = push_app(&mut b, s, arg, (i << 8) | j);
+        }
+        items.push(s);
+    }
+
+    let root = base + b.len() as u64;
+    b.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 246]);
+    b.extend_from_slice(&(items.len() as u64).to_le_bytes());
+    b.extend_from_slice(&(items.len() as u64).to_le_bytes());
+    for it in &items {
+        b.extend_from_slice(&it.to_le_bytes());
+    }
+    b[root_off..root_off + 8].copy_from_slice(&root.to_le_bytes());
+
+    let arch = compress_segments(
+        &[SegmentInput {
+            kind: SegmentKind::Olean,
+            data: &b,
+        }],
+        &[],
+        CompressOptions {
+            mode: TransformMode::S13,
+            backend: Backend::Zstd,
+            level: 4,
+            threads: 2,
+        },
+    )
+    .unwrap();
+    let info = verify(&arch, &[], 64 * 1024 * 1024).unwrap();
+    assert_eq!(info.mode, ArchiveMode::S13);
+    let dec = decompress_segments(&arch, &[], DecompressOptions::default()).unwrap();
+    assert_eq!(dec[0].data, b);
+
+    // 2. Append an unreferenced dead object right after root -> forces Post-Order S13 fallback!
+    let mut b_dead = b.clone();
+    let _dead = push_str(&mut b_dead, "unreferenced_dead_object");
+    let arch_dead = compress_segments(
+        &[SegmentInput {
+            kind: SegmentKind::Olean,
+            data: &b_dead,
+        }],
+        &[],
+        CompressOptions {
+            mode: TransformMode::S13,
+            backend: Backend::Zstd,
+            level: 4,
+            threads: 1,
+        },
+    )
+    .unwrap();
+    let info_dead = verify(&arch_dead, &[], 64 * 1024 * 1024).unwrap();
+    assert_eq!(info_dead.mode, ArchiveMode::S13);
+    let dec_dead = decompress_segments(&arch_dead, &[], DecompressOptions::default()).unwrap();
+    assert_eq!(dec_dead[0].data, b_dead);
+}
+
+#[test]
+fn pack_and_unpack_columnar_solid_archive_and_cli_filter() {
+    // Library API test: multi-bucket pack with S13, selective filter, verify, and path-traversal guard.
+    let (m0, _) = make_synthetic_olean(0x1_0000_0000, true);
+    let (m1, _) = make_synthetic_olean(0x2_0000_0000, true);
+    let (m2, _) = make_synthetic_olean(0x3_0000_0000, false);
+    let raw_non_olean = b"not an olean fallback blob".to_vec();
+
+    let inputs = vec![
+        PackModuleInput {
+            rel_path: "Mathlib/Algebra/A.olean".into(),
+            segments: vec![
+                SegmentInput {
+                    kind: SegmentKind::Olean,
+                    data: &m0,
+                },
+                SegmentInput {
+                    kind: SegmentKind::Private,
+                    data: &m1,
+                },
+            ],
+        },
+        PackModuleInput {
+            rel_path: "Mathlib/Algebra/B.olean".into(),
+            segments: vec![SegmentInput {
+                kind: SegmentKind::Olean,
+                data: &m2,
+            }],
+        },
+        PackModuleInput {
+            rel_path: "Mathlib/Order/C.olean".into(),
+            segments: vec![SegmentInput {
+                kind: SegmentKind::Olean,
+                data: &raw_non_olean,
+            }],
+        },
+    ];
+
+    let mut pack_bytes = Vec::new();
+    let idx = pack_modules_to_writer(
+        &inputs,
+        PackOptions {
+            mode: TransformMode::S13,
+            backend: Backend::Zstd,
+            level: 9,
+            bucket_size: 2, // force 2 buckets
+            threads: 2,
+        },
+        &mut pack_bytes,
+    )
+    .unwrap();
+    assert_eq!(idx.buckets.len(), 2);
+    assert_eq!(idx.total_modules, 3);
+    assert_eq!(idx.total_files, 4);
+
+    let inspected = inspect_pack(&pack_bytes).unwrap();
+    assert_eq!(inspected.total_modules, 3);
+    assert_eq!(inspected.buckets.len(), 2);
+    verify_pack(&pack_bytes, 2).unwrap();
+
+    // Selective unpack: only Mathlib/Order/ (touches only bucket 1)
+    let (_, filtered) = unpack_modules(
+        &pack_bytes,
+        Some("Mathlib/Order/"),
+        true,
+        64 * 1024 * 1024,
+        2,
+    )
+    .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].rel_path, "Mathlib/Order/C.olean");
+    assert_eq!(filtered[0].segments[0].1, raw_non_olean);
+
+    // Path traversal must be rejected on pack
+    let bad_input = vec![PackModuleInput {
+        rel_path: "../escape.olean".into(),
+        segments: vec![SegmentInput {
+            kind: SegmentKind::Olean,
+            data: &m0,
+        }],
+    }];
+    let mut bad_buf = Vec::new();
+    assert!(pack_modules_to_writer(&bad_input, PackOptions::default(), &mut bad_buf).is_err());
+
+    // End-to-end CLI pack / info / verify / unpack --filter
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_oleanz"));
+    let tmp = std::env::temp_dir().join(format!("oleanz_pack_cli_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let src = tmp.join("src");
+    fs::create_dir_all(src.join("PkgA")).unwrap();
+    fs::create_dir_all(src.join("PkgB")).unwrap();
+    fs::write(src.join("PkgA/One.olean"), &m0).unwrap();
+    fs::write(src.join("PkgA/One.olean.private"), &m1).unwrap();
+    fs::write(src.join("PkgB/Two.olean"), &m2).unwrap();
+
+    let pack_file = tmp.join("repo.olnzpack");
+    assert!(Command::new(&bin)
+        .args([
+            "pack",
+            src.to_str().unwrap(),
+            "-o",
+            pack_file.to_str().unwrap(),
+            "--bucket-size",
+            "1",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(&bin)
+        .args(["info", pack_file.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(&bin)
+        .args(["verify", pack_file.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+
+    let out_all = tmp.join("out_all");
+    assert!(Command::new(&bin)
+        .args([
+            "unpack",
+            pack_file.to_str().unwrap(),
+            "-o",
+            out_all.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(fs::read(out_all.join("PkgA/One.olean")).unwrap(), m0);
+    assert_eq!(
+        fs::read(out_all.join("PkgA/One.olean.private")).unwrap(),
+        m1
+    );
+    assert_eq!(fs::read(out_all.join("PkgB/Two.olean")).unwrap(), m2);
+
+    let out_sub = tmp.join("out_sub");
+    assert!(Command::new(&bin)
+        .args([
+            "unpack",
+            pack_file.to_str().unwrap(),
+            "-o",
+            out_sub.to_str().unwrap(),
+            "--filter",
+            "PkgB/",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert!(!out_sub.join("PkgA/One.olean").exists());
+    assert_eq!(fs::read(out_sub.join("PkgB/Two.olean")).unwrap(), m2);
+
+    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[cfg(feature = "xz")]
 #[test]
 fn roundtrip_xz_backend() {
     let (raw, _) = make_synthetic_olean(0x5_0000_0000, true);
-    for mode in [TransformMode::S12, TransformMode::S11] {
+    for mode in [TransformMode::S13, TransformMode::S12, TransformMode::S11] {
         let arch = compress_segments(
             &[SegmentInput {
                 kind: SegmentKind::Olean,

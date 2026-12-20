@@ -1,6 +1,6 @@
 [package]
 name = "oleanz"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Specialized bit-exact lossless compressor and decompressor for Lean 4 .olean artifacts"
 readme = "README.md"
@@ -14,6 +14,7 @@ pkg-config-zstd = ["zstd/pkg-config"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
+pco = "0.4"
 rustc-hash = "2.0"
 sha2 = "0.10"
 zstd = "0.13"

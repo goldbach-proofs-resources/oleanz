@@ -1,9 +1,11 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use oleanz::{
     compress_segments, compress_segments_to_writer, decompress_segments,
-    decompress_segments_to_writers, hex_bytes, inspect, inspect_header, verify_with_opts,
-    ArchiveMode, Backend, CompressOptions, DecompressOptions, Error, Result, SegmentInput,
-    SegmentKind, TransformMode, DEFAULT_MAX_EXPANDED_BYTES, STREAM_NAMES,
+    decompress_segments_to_writers, hex_bytes, inspect, inspect_header, inspect_pack,
+    pack_modules_to_writer, unpack_modules, verify_pack, verify_with_opts, ArchiveMode, Backend,
+    CompressOptions, DecompressOptions, Error, PackModuleInput, PackOptions, Result, SegmentInput,
+    SegmentKind, TransformMode, DEFAULT_BUCKET_SIZE, DEFAULT_MAX_EXPANDED_BYTES, PACK_MAGIC,
+    STREAM_NAMES,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -28,7 +30,9 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum CliMode {
-    /// v0.3.0 default: fixed 1B MRU + curried spine predictor + varint-split + selective Gray MPZ.
+    /// v0.4.0 default: canonical Pre-Order DFS + SPINE(k) + ptr_app_fn pred + binary range coder + Pcodec/bitSplit MPZ.
+    S13,
+    /// v0.3.0 compatible: fixed 1B MRU + curried spine predictor + varint-split + selective Gray MPZ.
     S12,
     /// v0.1/v0.2 compatible: role-split + 2-tier hot-4096 + per-role MRU-64.
     S11,
@@ -39,6 +43,7 @@ enum CliMode {
 impl From<CliMode> for TransformMode {
     fn from(m: CliMode) -> Self {
         match m {
+            CliMode::S13 => TransformMode::S13,
             CliMode::S12 => TransformMode::S12,
             CliMode::S11 => TransformMode::S11,
             CliMode::S4 => TransformMode::S4,
@@ -81,7 +86,7 @@ enum Cmd {
         #[arg(long = "ref")]
         refs: Vec<PathBuf>,
         /// Transform mode.
-        #[arg(long, value_enum, default_value_t = CliMode::S12)]
+        #[arg(long, value_enum, default_value_t = CliMode::S13)]
         mode: CliMode,
         /// Shorthand for --mode s4 (no MRU).
         #[arg(long)]
@@ -167,7 +172,7 @@ enum Cmd {
         #[arg(long = "ref")]
         refs: Vec<PathBuf>,
         /// Transform mode.
-        #[arg(long, value_enum, default_value_t = CliMode::S12)]
+        #[arg(long, value_enum, default_value_t = CliMode::S13)]
         mode: CliMode,
         /// Shorthand for --mode s4.
         #[arg(long)]
@@ -187,6 +192,68 @@ enum Cmd {
         /// Worker threads for directory benchmark.
         #[arg(short = 'j', long)]
         threads: Option<usize>,
+    },
+
+    /// Pack a directory of .olean modules into a columnar stream-transposed .olnzpack archive.
+    #[command(alias = "p")]
+    Pack {
+        /// Input directory containing .olean modules.
+        input: PathBuf,
+        /// Output .olnzpack archive file.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Do not auto-bundle sibling .olean.server and .olean.private files.
+        #[arg(long)]
+        single: bool,
+        /// Transform mode (s13 or s12).
+        #[arg(long, value_enum, default_value_t = CliMode::S13)]
+        mode: CliMode,
+        /// Entropy/LZ backend.
+        #[arg(long, value_enum, default_value_t = CliBackend::Zstd)]
+        backend: CliBackend,
+        /// Backend compression level (default: 9 for zstd, 6 for xz).
+        #[arg(short, long)]
+        level: Option<i32>,
+        /// Modules per independently-extractable columnar bucket.
+        #[arg(long, default_value_t = DEFAULT_BUCKET_SIZE)]
+        bucket_size: usize,
+        /// Overwrite existing output file.
+        #[arg(short, long)]
+        force: bool,
+        /// Worker threads.
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
+        /// Suppress summary output.
+        #[arg(short, long)]
+        quiet: bool,
+    },
+
+    /// Unpack a columnar .olnzpack archive (optionally filtered by module path prefix).
+    #[command(alias = "u")]
+    Unpack {
+        /// Input .olnzpack archive file.
+        input: PathBuf,
+        /// Output root directory.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Extract only modules whose relative path starts with this prefix (e.g. `Mathlib/Algebra/Group/`).
+        #[arg(long)]
+        filter: Option<String>,
+        /// Maximum expanded bytes allowed (default: 16 GiB).
+        #[arg(long, default_value_t = DEFAULT_MAX_EXPANDED_BYTES)]
+        max_size: u64,
+        /// Skip SHA-256 verification after decoding (not recommended).
+        #[arg(long)]
+        no_verify: bool,
+        /// Overwrite existing output files.
+        #[arg(short, long)]
+        force: bool,
+        /// Worker threads.
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
+        /// Suppress summary output.
+        #[arg(short, long)]
+        quiet: bool,
     },
 }
 
@@ -873,6 +940,26 @@ fn run(cli: Cli) -> Result<()> {
             let ref_slices: Vec<&[u8]> = ref_bufs.iter().map(|b| b.as_slice()).collect();
             for p in &inputs {
                 let raw = InputBuf::open(p)?;
+                if raw.len() >= 4 && &raw[..4] == PACK_MAGIC {
+                    if !refs.is_empty() {
+                        return Err(Error::InvalidArgument(
+                            "--ref is not supported for .olnzpack archives".into(),
+                        ));
+                    }
+                    let idx = verify_pack(&raw, st)?;
+                    println!(
+                        "OK {} [pack {} {}] {} bucket(s), {} mod(s), {} file(s), {} -> {}",
+                        p.display(),
+                        idx.mode.name(),
+                        idx.backend.name(),
+                        idx.buckets.len(),
+                        idx.total_modules,
+                        idx.total_files,
+                        fmt_mib(idx.archive_bytes),
+                        fmt_mib(idx.total_orig_bytes)
+                    );
+                    continue;
+                }
                 let info = verify_with_opts(
                     &raw,
                     &ref_slices,
@@ -896,6 +983,31 @@ fn run(cli: Cli) -> Result<()> {
 
         Cmd::Info { input } => {
             let raw = InputBuf::open(&input)?;
+            if raw.len() >= 4 && &raw[..4] == PACK_MAGIC {
+                let idx = inspect_pack(&raw)?;
+                let ratio = if idx.archive_bytes > 0 {
+                    idx.total_orig_bytes as f64 / idx.archive_bytes as f64
+                } else {
+                    1.0
+                };
+                println!("file:       {}", input.display());
+                println!("format:     OLZP v{}", idx.version);
+                println!("mode:       {}", idx.mode.name());
+                println!("backend:    {}", idx.backend.name());
+                println!("buckets:    {}", idx.buckets.len());
+                println!(
+                    "modules:    {} ({} files)",
+                    idx.total_modules, idx.total_files
+                );
+                println!(
+                    "size:       {} ({} B) -> {} ({} B), ratio {ratio:.2}x",
+                    fmt_mib(idx.total_orig_bytes),
+                    idx.total_orig_bytes,
+                    fmt_mib(idx.archive_bytes),
+                    idx.archive_bytes
+                );
+                return Ok(());
+            }
             let info = inspect(&raw)?;
             let ratio = info.total_orig_bytes as f64 / info.archive_bytes as f64;
             println!("file:       {}", input.display());
@@ -904,7 +1016,9 @@ fn run(cli: Cli) -> Result<()> {
             println!("backend:    {}", info.backend.name());
             println!("exceptions: {}", info.has_exceptions);
             if info.mpz_adaptive {
-                println!("mpz_codec:  adaptive (chunked bitplane/gray/sel-gray/zero-skip/raw)");
+                println!(
+                    "mpz_codec:  adaptive (chunked pco/bitsplit/bitplane/gray/sel-gray/zero-skip/raw)"
+                );
             }
             println!(
                 "size:       {} ({} B) -> {} ({} B), ratio {ratio:.2}x",
@@ -1311,6 +1425,160 @@ fn run(cli: Cli) -> Result<()> {
                     String::new()
                 }
             );
+        }
+
+        Cmd::Pack {
+            input,
+            output,
+            single,
+            mode,
+            backend,
+            level,
+            bucket_size,
+            force,
+            threads,
+            quiet,
+        } => {
+            if !input.is_dir() {
+                return Err(Error::InvalidArgument(format!(
+                    "pack input must be a directory: {}",
+                    input.display()
+                )));
+            }
+            let backend: Backend = backend.into();
+            let nt = default_threads(threads);
+            let lvl = level.unwrap_or(match backend {
+                Backend::Zstd => 9,
+                Backend::Xz => 6,
+                Backend::None => 0,
+            });
+            let opts = PackOptions {
+                mode: mode.into(),
+                backend,
+                level: lvl,
+                bucket_size: bucket_size.max(1),
+                threads: nt,
+            };
+            let t0 = Instant::now();
+            let discovered = collect_olean_modules(&input, single)?;
+            let mut bufs_per_mod: Vec<(String, Vec<(SegmentKind, InputBuf)>)> =
+                Vec::with_capacity(discovered.len());
+            for (_pkg, rel, group) in &discovered {
+                let rel_norm = rel.to_string_lossy().replace('\\', "/");
+                let bufs = read_files(group)?;
+                let segs = group
+                    .iter()
+                    .zip(bufs)
+                    .map(|(p, b)| (SegmentKind::from_filename(&p.to_string_lossy()), b))
+                    .collect();
+                bufs_per_mod.push((rel_norm, segs));
+            }
+            let pack_inputs: Vec<PackModuleInput<'_>> = bufs_per_mod
+                .iter()
+                .map(|(rel_path, segs)| PackModuleInput {
+                    rel_path: rel_path.clone(),
+                    segments: segs
+                        .iter()
+                        .map(|(kind, b)| SegmentInput {
+                            kind: *kind,
+                            data: b.as_slice(),
+                        })
+                        .collect(),
+                })
+                .collect();
+            let idx = write_atomic_with(&output, force, |bw| {
+                pack_modules_to_writer(&pack_inputs, opts, bw)
+            })?;
+            if !quiet {
+                let ratio = if idx.archive_bytes > 0 {
+                    idx.total_orig_bytes as f64 / idx.archive_bytes as f64
+                } else {
+                    1.0
+                };
+                println!(
+                    "Packed {} module(s) ({} files, {} bucket(s)) -> {} [{} {}:{}]: {} -> {} ({ratio:.2}x) in {:.2}s ({nt} threads)",
+                    idx.total_modules,
+                    idx.total_files,
+                    idx.buckets.len(),
+                    output.display(),
+                    idx.mode.name(),
+                    idx.backend.name(),
+                    opts.level,
+                    fmt_mib(idx.total_orig_bytes),
+                    fmt_mib(idx.archive_bytes),
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+        }
+
+        Cmd::Unpack {
+            input,
+            output,
+            filter,
+            max_size,
+            no_verify,
+            force,
+            threads,
+            quiet,
+        } => {
+            let nt = default_threads(threads);
+            let t0 = Instant::now();
+            let raw = InputBuf::open(&input)?;
+            let filter_norm = filter.as_deref().map(|s| s.replace('\\', "/"));
+            let (_idx, modules) = unpack_modules(
+                &raw,
+                filter_norm.as_deref(),
+                !no_verify,
+                max_size,
+                nt,
+            )?;
+            let mut total_bytes = 0u64;
+            let mut total_files = 0usize;
+            for m in &modules {
+                let base_rel = PathBuf::from(&m.rel_path);
+                let primary = output.join(&base_rel);
+                if m.segments.len() == 1 {
+                    let (_, ref data, _) = m.segments[0];
+                    write_atomic_with(&primary, force, |bw| {
+                        bw.write_all(data)?;
+                        Ok(())
+                    })?;
+                    total_bytes += data.len() as u64;
+                    total_files += 1;
+                } else {
+                    let base_str = primary.to_string_lossy();
+                    let stem = base_str.strip_suffix(".olean").unwrap_or(&base_str);
+                    // Write companion segments (.private/.server) before primary .olean.
+                    let mut pairs: Vec<(PathBuf, &[u8])> = Vec::with_capacity(m.segments.len());
+                    for (si, (kind, data, _)) in m.segments.iter().enumerate() {
+                        let p = match kind {
+                            SegmentKind::Olean => PathBuf::from(format!("{stem}.olean")),
+                            SegmentKind::Server => PathBuf::from(format!("{stem}.olean.server")),
+                            SegmentKind::Private => PathBuf::from(format!("{stem}.olean.private")),
+                            SegmentKind::Other => PathBuf::from(format!("{stem}.part{si}.bin")),
+                        };
+                        pairs.push((p, data.as_slice()));
+                    }
+                    for (dst, data) in pairs.into_iter().rev() {
+                        write_atomic_with(&dst, force, |bw| {
+                            bw.write_all(data)?;
+                            Ok(())
+                        })?;
+                        total_bytes += data.len() as u64;
+                        total_files += 1;
+                    }
+                }
+            }
+            if !quiet {
+                println!(
+                    "Unpacked {} module(s) ({total_files} files, {}) into {} in {:.2}s ({nt} threads){}",
+                    modules.len(),
+                    fmt_mib(total_bytes),
+                    output.display(),
+                    t0.elapsed().as_secs_f64(),
+                    if no_verify { " (unverified)" } else { " (sha256 ok)" }
+                );
+            }
         }
     }
     Ok(())

@@ -8,7 +8,10 @@ mod io_bits;
 mod lean_hash;
 pub mod mpz_codec;
 mod olean;
+pub mod pack;
+mod range_coder;
 pub mod transform;
+mod transform_s13;
 
 pub use backend::Backend;
 pub use error::{hex_bytes, Error, Result};
@@ -18,5 +21,10 @@ pub use format::{
     verify_with_opts, ArchiveHeaderInfo, ArchiveInfo, ArchiveMode, CompressOptions, DecodedSegment,
     DecompressOptions, RefInfo, SegmentInfo, SegmentInput, SegmentKind, StreamStat,
     DEFAULT_MAX_EXPANDED_BYTES, MAGIC, VERSION,
+};
+pub use pack::{
+    inspect_pack, pack_modules_to_writer, unpack_modules, verify_pack, PackBucketMeta, PackIndex,
+    PackModuleInput, PackModuleMeta, PackOptions, UnpackedModule, DEFAULT_BUCKET_SIZE, PACK_MAGIC,
+    PACK_VERSION,
 };
 pub use transform::{TransformMode, STREAM_NAMES};
