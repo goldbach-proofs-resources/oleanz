@@ -39,6 +39,7 @@ use crate::olean::{
     AddrIndex, OleanHeader, ScannedSegment, TAG_ARRAY, TAG_MAX_CTOR, TAG_MPZ, TAG_SCALAR_ARRAY,
     TAG_STRING,
 };
+use crate::transform_s13;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 pub const NUM_STREAMS_V1: usize = 26;
@@ -46,23 +47,24 @@ pub const NUM_STREAMS_S12: usize = 29;
 pub const NUM_STREAMS: usize = NUM_STREAMS_V1;
 pub const MAX_STREAMS: usize = NUM_STREAMS_S12;
 
-const NUM_PTR_ROLES: usize = 9;
-const HOT_K: usize = 4096;
-const MRU_CAP_MAX: usize = 64;
-const SPINE_K: usize = 4;
+pub(crate) const NUM_PTR_ROLES: usize = 9;
+pub(crate) const HOT_K: usize = 4096;
+pub(crate) const MRU_CAP_MAX: usize = 64;
+pub(crate) const SPINE_K: usize = 4;
 const MAX_SHAPES: usize = 216;
-const APP_FOLD_BASE: u8 = 216; // 216..=219 for Expr.app (5,2,8) with 2-bit top mask
-const SHAPE_ESCAPE: u8 = 220;
+pub(crate) const APP_FOLD_BASE: u8 = 216; // 216..=219 for Expr.app (5,2,8) with 2-bit top mask
+pub(crate) const SHAPE_ESCAPE: u8 = 220;
 
 // Compact pointer code space (no `<< 1` wasted bit):
 //   0         -> external pointer index (prefix-varint in `ptr_ext`)
 //   1..=8     -> inline scalar 0..=7
-//   9         -> escape scalar (uleb128(v - 8), in tail stream for S12)
+//   9         -> escape scalar (uleb128(v - 8), in tail stream for S12/S13)
 //   10..      -> object ref code:
 //                S11/S4: hot (t0+t1) -> mru -> shared_id
 //                S12:    [spine(0..4) for ptr_app_arg] -> t0 -> mru -> t1 -> shared_id
-const SC_SMALL: u64 = 8;
-const OBJ_BASE: u64 = 2 + SC_SMALL;
+//                S13:    [pred(0..4) for ptr_app_fn & ptr_app_arg] -> t0 -> mru -> t1 -> shared_id
+pub(crate) const SC_SMALL: u64 = 8;
+pub(crate) const OBJ_BASE: u64 = 2 + SC_SMALL;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -71,8 +73,11 @@ pub enum TransformMode {
     S11 = 1,
     /// v0.1/v0.2 compatible: role-split + 2-tier hot-4096 + absolute `shared_id` (no MRU).
     S4 = 2,
-    /// v0.3.0 default: fixed 1B MRU + curried spine predictor + varint-split + selective Gray MPZ.
+    /// v0.3.0 compatible: fixed 1B MRU + curried spine predictor + varint-split + selective Gray MPZ.
     S12 = 3,
+    /// v0.4.0 default: canonical Pre-Order DFS + SPINE(k) flattening + ptr_app_fn predictor +
+    /// context-adaptive binary range coder (shared_bits/inline_bits) + Pcodec/bitSplit MPZ.
+    S13 = 4,
 }
 
 impl TransformMode {
@@ -80,21 +85,21 @@ impl TransformMode {
     pub fn num_streams(self) -> usize {
         match self {
             TransformMode::S11 | TransformMode::S4 => NUM_STREAMS_V1,
-            TransformMode::S12 => NUM_STREAMS_S12,
+            TransformMode::S12 | TransformMode::S13 => NUM_STREAMS_S12,
         }
     }
 
     #[inline(always)]
     fn mru_cap(self) -> usize {
         match self {
-            TransformMode::S11 | TransformMode::S12 => MRU_CAP_MAX,
+            TransformMode::S11 | TransformMode::S12 | TransformMode::S13 => MRU_CAP_MAX,
             TransformMode::S4 => 0,
         }
     }
 
     #[inline(always)]
     fn use_delta_on_miss(self) -> bool {
-        matches!(self, TransformMode::S11 | TransformMode::S12)
+        matches!(self, TransformMode::S11 | TransformMode::S12 | TransformMode::S13)
     }
 
     #[inline(always)]
@@ -102,11 +107,17 @@ impl TransformMode {
         matches!(self, TransformMode::S12)
     }
 
+    #[inline(always)]
+    pub fn is_s13(self) -> bool {
+        matches!(self, TransformMode::S13)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             TransformMode::S11 => "s11",
             TransformMode::S4 => "s4",
             TransformMode::S12 => "s12",
+            TransformMode::S13 => "s13",
         }
     }
 }
@@ -173,7 +184,7 @@ pub const STREAM_NAMES: [&str; MAX_STREAMS] = [
 ];
 
 #[inline(always)]
-fn tail_stream_for_role(role: usize) -> usize {
+pub(crate) fn tail_stream_for_role(role: usize) -> usize {
     match role {
         1 => STREAM_PTR_APP_FN_TAIL,
         2 => STREAM_PTR_APP_ARG_TAIL,
@@ -232,14 +243,14 @@ impl SegmentSink for VecSink {
 }
 
 /// Stack-allocated inline MRU cache (zero heap indirection, L1 hot).
-struct Mru {
+pub(crate) struct Mru {
     buf: [u32; MRU_CAP_MAX],
     len: usize,
     cap: usize,
 }
 
 impl Mru {
-    fn new(cap: usize) -> Self {
+    pub(crate) fn new(cap: usize) -> Self {
         debug_assert!(cap <= MRU_CAP_MAX);
         Self {
             buf: [0u32; MRU_CAP_MAX],
@@ -249,7 +260,7 @@ impl Mru {
     }
 
     #[inline]
-    fn find_and_touch(&mut self, id: u32) -> Option<usize> {
+    pub(crate) fn find_and_touch(&mut self, id: u32) -> Option<usize> {
         let len = self.len;
         let slice = &mut self.buf[..len];
         for i in 0..len {
@@ -266,7 +277,7 @@ impl Mru {
     }
 
     #[inline]
-    fn get_and_touch(&mut self, idx: usize) -> Option<u32> {
+    pub(crate) fn get_and_touch(&mut self, idx: usize) -> Option<u32> {
         if idx >= self.len {
             return None;
         }
@@ -279,7 +290,7 @@ impl Mru {
     }
 
     #[inline]
-    fn push(&mut self, id: u32) {
+    pub(crate) fn push(&mut self, id: u32) {
         if self.cap == 0 {
             return;
         }
@@ -306,13 +317,13 @@ struct SpineEntry {
     len: u8,
 }
 
-struct SpineTable {
+pub(crate) struct SpineTable {
     entries: Vec<SpineEntry>,
     mask: usize,
 }
 
 impl SpineTable {
-    fn for_objs(n_total_objs: usize) -> Self {
+    pub(crate) fn for_objs(n_total_objs: usize) -> Self {
         let sz = (n_total_objs / 8)
             .clamp(256, 65536)
             .next_power_of_two()
@@ -329,7 +340,7 @@ impl SpineTable {
     }
 
     #[inline]
-    fn find_and_touch(&mut self, key: u64, tid: u32) -> Option<usize> {
+    pub(crate) fn find_and_touch(&mut self, key: u64, tid: u32) -> Option<usize> {
         let idx = self.slot_idx(key);
         let e = &mut self.entries[idx];
         if e.len > 0 && e.key == key {
@@ -358,7 +369,7 @@ impl SpineTable {
     }
 
     #[inline]
-    fn get_and_touch(&mut self, key: u64, slot: usize) -> Option<u32> {
+    pub(crate) fn get_and_touch(&mut self, key: u64, slot: usize) -> Option<u32> {
         let idx = self.slot_idx(key);
         let e = &mut self.entries[idx];
         if e.len == 0 || e.key != key || slot >= e.len as usize {
@@ -373,7 +384,7 @@ impl SpineTable {
     }
 
     #[inline]
-    fn push(&mut self, key: u64, tid: u32) {
+    pub(crate) fn push(&mut self, key: u64, tid: u32) {
         let idx = self.slot_idx(key);
         let e = &mut self.entries[idx];
         if e.len > 0 && e.key == key {
@@ -391,7 +402,7 @@ impl SpineTable {
 }
 
 #[inline(always)]
-fn ptr_role(tag: u8, nobj: u8, sc_len: u16, i: usize) -> usize {
+pub(crate) fn ptr_role(tag: u8, nobj: u8, sc_len: u16, i: usize) -> usize {
     if tag == 5 && nobj == 2 && sc_len == 8 {
         if i == 0 {
             1
@@ -410,7 +421,7 @@ fn ptr_role(tag: u8, nobj: u8, sc_len: u16, i: usize) -> usize {
 }
 
 #[inline(always)]
-fn resolve_ptr(scanned: &[ScannedSegment], p: u64, cur_id: u32) -> RefVal {
+pub(crate) fn resolve_ptr(scanned: &[ScannedSegment], p: u64, cur_id: u32) -> RefVal {
     if p & 1 == 1 {
         return RefVal::Scalar(p >> 1);
     }
@@ -465,9 +476,9 @@ fn resolve_ptr_live(
     RefVal::Ext(p)
 }
 
-/// Populate `SemState` (and optionally `obj_addrs` and `S12` spine state) for read-only
+/// Populate `SemState` (and optionally `obj_addrs` and `S12`/`S13` spine state) for read-only
 /// reference segments. Executed identically on encode and decode.
-fn populate_ref_semantics(
+pub(crate) fn populate_ref_semantics(
     ref_segs: &[&[u8]],
     scanned_refs: &[ScannedSegment],
     sem: &mut SemState,
@@ -559,6 +570,9 @@ pub fn encode(
     level: i32,
     threads: usize,
 ) -> Result<Option<EncodedStreams>> {
+    if mode.is_s13() {
+        return transform_s13::encode(segs, ref_segs, backend, level, threads);
+    }
     let mut scanned = Vec::with_capacity(ref_segs.len() + segs.len());
     let mut next_id = 0u32;
     for (i, &r) in ref_segs.iter().enumerate() {
@@ -1220,6 +1234,18 @@ pub fn decode_to_sinks<S: SegmentSink>(
     threads: usize,
     sinks: &mut [S],
 ) -> Result<()> {
+    if mode.is_s13() {
+        return transform_s13::decode_to_sinks(
+            streams,
+            expected_seg_lens,
+            ref_segs,
+            has_exceptions,
+            mpz_adaptive,
+            backend,
+            threads,
+            sinks,
+        );
+    }
     let expected_ns = mode.num_streams();
     if streams.len() != expected_ns {
         return Err(Error::CorruptData("unexpected stream slice count"));

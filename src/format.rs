@@ -4,7 +4,9 @@
 use crate::backend::{Backend, CodecDecoder, CodecEncoder};
 use crate::error::{Error, Result};
 use crate::io_bits::{put_uleb, Cursor};
-use crate::transform::{self, SegmentSink, TransformMode, MAX_STREAMS, STREAM_MPZ};
+use crate::transform::{
+    self, SegmentSink, TransformMode, MAX_STREAMS, STREAM_MPZ, STREAM_SHARED_BITS,
+};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -78,6 +80,7 @@ pub enum ArchiveMode {
     S11,
     S4,
     S12,
+    S13,
 }
 
 impl ArchiveMode {
@@ -87,6 +90,7 @@ impl ArchiveMode {
             ArchiveMode::S11 => 1,
             ArchiveMode::S4 => 2,
             ArchiveMode::S12 => 3,
+            ArchiveMode::S13 => 4,
         }
     }
 
@@ -96,6 +100,7 @@ impl ArchiveMode {
             1 => Ok(ArchiveMode::S11),
             2 => Ok(ArchiveMode::S4),
             3 => Ok(ArchiveMode::S12),
+            4 => Ok(ArchiveMode::S13),
             _ => Err(Error::UnsupportedMode(v)),
         }
     }
@@ -106,6 +111,7 @@ impl ArchiveMode {
             ArchiveMode::S11 => Some(TransformMode::S11),
             ArchiveMode::S4 => Some(TransformMode::S4),
             ArchiveMode::S12 => Some(TransformMode::S12),
+            ArchiveMode::S13 => Some(TransformMode::S13),
         }
     }
 
@@ -115,6 +121,7 @@ impl ArchiveMode {
             ArchiveMode::S11 => "s11",
             ArchiveMode::S4 => "s4",
             ArchiveMode::S12 => "s12",
+            ArchiveMode::S13 => "s13",
         }
     }
 }
@@ -193,7 +200,7 @@ pub struct CompressOptions {
 impl Default for CompressOptions {
     fn default() -> Self {
         Self {
-            mode: TransformMode::S12,
+            mode: TransformMode::S13,
             backend: Backend::Zstd,
             level: Backend::Zstd.default_level(),
             threads: 1,
@@ -233,7 +240,7 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 /// levels are respected verbatim.
 #[inline]
 fn stream_compress_level(opts: CompressOptions, stream_idx: usize, stream_len: usize) -> i32 {
-    if opts.mode == TransformMode::S12
+    if matches!(opts.mode, TransformMode::S12 | TransformMode::S13)
         && opts.backend == Backend::Zstd
         && stream_idx != STREAM_MPZ
         && (4..=8).contains(&opts.level)
@@ -515,7 +522,11 @@ fn prepare_archive<'a>(
         if s.is_empty() {
             continue;
         }
-        if (i == STREAM_MPZ && mpz_adaptive) || opts.backend == Backend::None || s.len() <= 16 {
+        if (i == STREAM_MPZ && mpz_adaptive)
+            || (opts.mode == TransformMode::S13 && i == STREAM_SHARED_BITS)
+            || opts.backend == Backend::None
+            || s.len() <= 16
+        {
             raw_mask |= 1u32 << i;
         } else {
             compress_jobs.push(i);
@@ -631,6 +642,7 @@ fn prepare_archive<'a>(
         TransformMode::S11 => ArchiveMode::S11,
         TransformMode::S4 => ArchiveMode::S4,
         TransformMode::S12 => ArchiveMode::S12,
+        TransformMode::S13 => ArchiveMode::S13,
     };
     let mut prefix = Vec::with_capacity(288 + ref_infos.len() * 42 + seg_infos.len() * 42);
     write_header(&mut prefix, amode, opts.backend, flags, &ref_infos, &seg_infos);
@@ -811,7 +823,7 @@ pub fn inspect(archive: &[u8]) -> Result<ArchiveInfo> {
                 stored_raw: hdr.backend == Backend::None,
             });
         }
-        ArchiveMode::S11 | ArchiveMode::S4 | ArchiveMode::S12 => {
+        ArchiveMode::S11 | ArchiveMode::S4 | ArchiveMode::S12 | ArchiveMode::S13 => {
             let expected_ns = hdr.mode.to_transform_mode().unwrap().num_streams();
             if hdr.flags & FLAG_PER_STREAM == 0 {
                 return Err(Error::CorruptData("missing FLAG_PER_STREAM"));
