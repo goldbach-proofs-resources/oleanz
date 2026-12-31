@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use oleanz::{
     compress_segments, compress_segments_to_writer, decompress_segments,
     decompress_segments_to_writers, hex_bytes, inspect, inspect_header, inspect_pack,
-    pack_modules_to_writer, unpack_modules, verify_pack, verify_with_opts, ArchiveMode, Backend,
+    pack_modules_to_writer, unpack_modules, verify_with_opts, ArchiveMode, Backend,
     CompressOptions, DecompressOptions, Error, PackModuleInput, PackOptions, Result, SegmentInput,
     SegmentKind, TransformMode, DEFAULT_BUCKET_SIZE, DEFAULT_MAX_EXPANDED_BYTES, PACK_MAGIC,
     STREAM_NAMES,
@@ -136,10 +136,10 @@ enum Cmd {
         quiet: bool,
     },
 
-    /// Verify archive integrity by streaming decode and checking every segment's SHA-256.
+    /// Verify archive integrity by checking every segment's SHA-256.
     #[command(alias = "v")]
     Verify {
-        /// Input .oleanz file(s).
+        /// Input .oleanz or .olnzpack file(s).
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
         /// Read-only parent .olean context file(s) for single-archive --ref verification.
@@ -946,7 +946,8 @@ fn run(cli: Cli) -> Result<()> {
                             "--ref is not supported for .olnzpack archives".into(),
                         ));
                     }
-                    let idx = verify_pack(&raw, st)?;
+                    // verify_pack uses the default limit. Honor the per-archive CLI limit here.
+                    let (idx, _) = unpack_modules(&raw, None, true, max_size, st)?;
                     println!(
                         "OK {} [pack {} {}] {} bucket(s), {} mod(s), {} file(s), {} -> {}",
                         p.display(),

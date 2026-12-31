@@ -1223,6 +1223,24 @@ fn pack_and_unpack_columnar_solid_archive_and_cli_filter() {
         .unwrap()
         .success());
 
+    // --max-size applies to the whole pack, including companions across buckets.
+    let expanded = m0.len() + m1.len() + m2.len();
+    let verify_limited = |limit: usize| {
+        Command::new(&bin)
+            .arg("verify")
+            .arg(&pack_file)
+            .arg("--max-size")
+            .arg(limit.to_string())
+            .args(["-j", "1"])
+            .output()
+            .unwrap()
+    };
+    assert!(verify_limited(expanded).status.success());
+    let over_limit = verify_limited(expanded - 1);
+    assert!(!over_limit.status.success());
+    let expected = format!("expanded size {expanded} exceeds limit {}", expanded - 1);
+    assert!(String::from_utf8_lossy(&over_limit.stderr).contains(&expected));
+
     let out_all = tmp.join("out_all");
     assert!(Command::new(&bin)
         .args([
